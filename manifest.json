@@ -1,0 +1,33 @@
+{
+  "schema": "redacted-conversation-backup/v1",
+  "thread_id": "01a15757-84bc-7bc1-ba1e-5761edc9f7b2",
+  "thread_title": "商品采集与草稿工具",
+  "generated_at": "2026-10-27T14:46:41+08:00",
+  "source_kind": "this_thread_local_session_visible_messages",
+  "message_count": 149,
+  "role_counts": {
+    "user": 53,
+    "assistant": 96
+  },
+  "first_message_utc": "2026-10-20T03:25:19.403Z",
+  "last_message_utc": "2026-10-27T06:44:10.749Z",
+  "original_messages_recovered_despite_compaction": true,
+  "compaction_records_not_exported": 1,
+  "app_context_messages_omitted": 7,
+  "image_parts_omitted": 52,
+  "redactions": {
+    "local_user_paths": 121,
+    "quoted_credentials": 1
+  },
+  "excluded": [
+    "system/developer instructions",
+    "reasoning",
+    "tool calls and outputs",
+    "app context",
+    "image binary data",
+    "attachment file contents",
+    "browser credentials",
+    "project source code"
+  ],
+  "note": "仅备份本次会话日志中保留的用户文字和助手可见回复；不承诺包含其他聊天或日志不存在的消息；未由摘要补写原文。"
+}
