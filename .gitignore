@@ -1,0 +1,15 @@
+__pycache__/
+*.egg-info/
+.venv/
+data/
+.env
+config.local.json
+*.sqlite*
+browser-session-state.json
+.idea/
+.vscode/
+*.log
+*.har
+*.pem
+*.key
+.env.*

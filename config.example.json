@@ -1,0 +1,86 @@
+{
+  "browser_channel": "chrome",
+  "browser_executable": "",
+  "image_hosts": [],
+  "product": {
+    "verified": false,
+    "verified_at": null,
+    "title": {"selector": ""},
+    "main_images": {"selector": "", "attribute": "src"},
+    "detail_images": {"selector": "", "attribute": "src"},
+    "category_id": {"selector": "", "attribute": "value"},
+    "skus": {
+      "row_selector": "",
+      "price_unit": "yuan",
+      "id": {"selector": "", "attribute": "data-sku-id"},
+      "specs": {},
+      "price": {"selector": ""},
+      "stock": {"selector": ""},
+      "image": {"selector": "", "attribute": "src"}
+    },
+    "attributes": {
+      "row_selector": "",
+      "id": {"selector": "", "attribute": "data-id"},
+      "name": {"selector": ""},
+      "value": {"selector": ""}
+    }
+  },
+  "merchant": {
+    "verified": false,
+    "verified_at": null,
+    "expected_store_id": "",
+    "expected_store_name": "",
+    "settings_url": "",
+    "store_id": {"selector": "", "attribute": "data-store-id"},
+    "shipping_templates": {"row_selector": "", "id": {"selector": "", "attribute": "value"}, "name": {"selector": ""}},
+    "category_attributes": {"row_selector": "", "id": {"selector": "", "attribute": "data-id"}, "name": {"selector": ""}}
+  },
+  "draft": {
+    "verified": false,
+    "verified_at": null,
+    "create_url": "",
+    "save_button_name": "保存草稿",
+    "success_selector": "",
+    "saved_id": {"selector": ""},
+    "reopen_url_template": "",
+    "allowed_dispatch_values": [],
+    "form": {
+      "title": {"selector": "", "mode": "fill"},
+      "category_id": {"selector": "", "mode": "select"},
+      "shipping_template_id": {"selector": "", "mode": "select"},
+      "dispatch_value": {"selector": "", "mode": "select"},
+      "attributes": {},
+      "main_images": {"selector": "", "mode": "files"},
+      "detail_images": {"selector": "", "mode": "files"},
+      "skus": {
+        "row_selector": "",
+        "specs": {},
+        "price": {"selector": "", "mode": "fill"},
+        "stock": {"selector": "", "mode": "fill"},
+        "image": {"selector": "", "mode": "files"}
+      }
+    },
+    "read": {
+      "title": {"selector": "", "attribute": "value"},
+      "category_id": {"selector": "", "attribute": "value"},
+      "shipping_template_id": {"selector": "", "attribute": "value"},
+      "dispatch_value": {"selector": "", "attribute": "value"},
+      "main_images": {"selector": "", "attribute": "src"},
+      "detail_images": {"selector": "", "attribute": "src"},
+      "skus": {
+        "row_selector": "",
+        "price_unit": "yuan",
+        "specs": {},
+        "price": {"selector": "", "attribute": "value"},
+        "stock": {"selector": "", "attribute": "value"},
+        "image": {"selector": "", "attribute": "src"}
+      },
+      "attributes": {
+        "row_selector": "",
+        "id": {"selector": "", "attribute": "data-id"},
+        "name": {"selector": ""},
+        "value": {"selector": "", "attribute": "value"}
+      }
+    }
+  }
+}
