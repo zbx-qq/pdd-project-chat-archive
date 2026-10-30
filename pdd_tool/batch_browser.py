@@ -19,8 +19,10 @@ STOP_CODES = {'LOGIN_OR_SECURITY_REQUIRED', 'SECURITY_CHALLENGE', 'ACCESS_RESTRI
 
 
 class ExistingChromeCollector:
-    def __init__(self, store):
+    def __init__(self, store, *, browser_connection=None, guard=None):
         self.store = store
+        self.browser_connection = browser_connection
+        self.guard = guard or (lambda: None)
         self.stack = contextlib.ExitStack()
         self.owned_pages = []
 
@@ -31,14 +33,15 @@ class ExistingChromeCollector:
         try:
             WINDOW_SLOTS.acquire()
             self.stack.callback(WINDOW_SLOTS.release)
-            self.browser = self.stack.enter_context(connected_browser(endpoint))
+            connection = self.browser_connection or connected_browser
+            self.browser = self.stack.enter_context(connection(endpoint))
             contexts = [c for c in self.browser.contexts if any(
                 urlsplit(p.url).hostname == 'mobile.yangkeduo.com' for p in c.pages)]
             if not contexts and len(self.browser.contexts) == 1:
                 contexts = list(self.browser.contexts)
             if len(contexts) != 1:
                 raise ToolError('COOKIE_CONTEXT_AMBIGUOUS', '无法确定唯一的原Chrome商品会话。')
-            self.window = ChromeWindow(self.browser, contexts[0])
+            self.window = ChromeWindow(self.browser, contexts[0],operation_guard=self.guard)
             self.stack.callback(self.window.close, keep_pages=False)
             return self
         except BaseException:
@@ -54,11 +57,15 @@ class ExistingChromeCollector:
         self.stack.close()  # disconnect our client only, never close the user's browser
 
     def collect(self, url, source):
+        self.guard()
+        if not self.browser.is_connected():
+            raise ToolError('CDP_CONNECTION_FAILED', '原Chrome连接已断开，本批采集停止；请重新发起任务。')
         link = self.store.add_link(url, source)
         # Each item gets its own window in the SAME existing login context.
         # Never navigate a user's source tab or another worker's product page.
         page = self.window.new_page()
         response = page.goto(url, wait_until='domcontentloaded', timeout=30000)
+        self.guard()
         status = response.status if response else None
         if status in {401, 403, 429}:
             raise ToolError('ACCESS_RESTRICTED', '平台拒绝访问或要求验证，本批采集已停止。')
@@ -70,12 +77,14 @@ class ExistingChromeCollector:
             raise ToolError('PRODUCT_ID_MISMATCH', '商品跳转ID与已登记链接不一致。')
         deadline = time.monotonic() + 10
         while True:
+            self.guard()
             state = page.evaluate(READ_PRODUCT_STATE)
             if state.get('goods') or state.get('need_login') is True or time.monotonic() >= deadline:
                 break
             page.wait_for_timeout(250)  # hydration observation only; no request replay
             check_block(page)
         product = normalize_product_state(state, expected)
+        self.guard()
         directory = evidence(page, self.store, f"batch-product-{product['goods_id']}", body=False)
         write_json(directory / 'product.json', product)
         self.store.resolve(link['id'], product['goods_id'], 'partial', '原Chrome实际采集；商家类目与草稿适配另行核验。')

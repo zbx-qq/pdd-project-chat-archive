@@ -33,7 +33,7 @@ def review_plan(prepared):
     if models and all(re.match(r'^iphone\b', model, re.I) for model in models):
         attributes.setdefault('适用品牌', 'Apple/苹果')
         origins.setdefault('适用品牌', 'sku_models_draft_suggestion')
-    if models:
+    if models and '适用型号' not in attributes:
         attributes['适用型号'] = list(models)
         origins['适用型号'] = 'source_sku_models'
     for name, word, value in [('保护套质地', '硅胶', '硅胶'), ('款式', '全包', '全包式')]:
@@ -58,19 +58,36 @@ def fill_product_attributes(page, prepared, find_item):
               'pending': [],
               'requires_owner_review': True}
     for name, value in plan['attributes'].items():
-        try:
-            item = find_item(page, name)
-            values = value if isinstance(value, list) else [value]
-            selected = fill_attribute(page, item, name, values)
-            result['attribute_results'][name] = selected
-            if selected['status'] != 'selected':
-                result['pending'].append(f'{name}尚未完全匹配；未选中：{selected["missing"]}；额外项：{selected["extra"]}')
-                continue
-            result['filled'][name] = value
-            print(f'商品属性：{name} = {len(values)}个型号' if name == '适用型号' else f'商品属性：{name} = {value}', flush=True)
-        except (ToolError, PlaywrightError) as error:
-            result['pending'].append(f'{name}拟填“{value}”，尚未确认选择成功：{error}')
-    if '品牌' not in result['filled']:
+        values = value if isinstance(value, list) else [value]
+        failures = []
+        for attempt in range(1, 4):
+            try:
+                # Resolve again after dependent controls or menus rebuild.
+                # fill_attribute reads existing tags and skips selected values.
+                item = find_item(page, name)
+                selected = fill_attribute(page, item, name, values)
+                result['attribute_results'][name] = {**selected, 'attempt_count': attempt,
+                                                     'attempt_errors': list(failures)}
+                if selected['status'] == 'selected':
+                    result['filled'][name] = value
+                    print(f'商品属性：{name} = {len(values)}个型号' if name == '适用型号' else f'商品属性：{name} = {value}', flush=True)
+                    break
+                reason = f'未选中：{selected["missing"]}；额外项：{selected["extra"]}'
+                failures.append({'attempt': attempt, 'code': 'ATTRIBUTE_PARTIAL', 'message': reason})
+                pending = f'{name}尚未完全匹配（已尝试{attempt}次）；{reason}'
+            except (ToolError, PlaywrightError) as error:
+                failures.append({'attempt': attempt, 'code': getattr(error, 'code', type(error).__name__),
+                                 'message': str(error)})
+                result['attribute_results'][name] = {'status': 'failed', 'expected': values,
+                                                     'attempt_count': attempt, 'attempt_errors': list(failures)}
+                pending = f'{name}拟填“{value}”，尚未确认选择成功（已尝试{attempt}次）：{error}'
+            if attempt == 3:
+                result['attribute_results'][name]['attempt_errors'] = list(failures)
+                result['pending'].append(pending)
+                break
+            print(f'商品属性：{name}未完成，1秒后第{attempt}次重试，只补本字段未选中的值。', flush=True)
+            page.wait_for_timeout(1000)
+    if not plan['product_brand']:
         result['pending'].append('商品自身品牌尚不确定，未把适用手机品牌当作商品品牌填写')
     result['pending'].append('草稿拟值待老板确认；原属性与根据标题/SKU拟定的值已分别记录来源')
     return result

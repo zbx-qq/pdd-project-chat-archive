@@ -13,3 +13,7 @@ browser-session-state.json
 *.pem
 *.key
 .env.*
+
+build/
+release/
+*.spec

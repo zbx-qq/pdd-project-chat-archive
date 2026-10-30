@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from urllib.parse import urlsplit
+import uuid
 
 from .assets import download_assets
 from .browser_attach import connected_browser
@@ -15,20 +16,24 @@ from .ui_guard import WINDOW_SLOTS
 
 
 class ExistingChromeMerchant:
-    def __init__(self, store, store_name, image_hosts):
+    def __init__(self, store, store_name, image_hosts, *, browser_connection=None, operation_guard=None):
         self.store, self.store_name, self.image_hosts = store, store_name, image_hosts
+        self.browser_connection = browser_connection
+        self.operation_guard=operation_guard
         self.stack = ExitStack()
+        self.failed_pages=[]
 
     def __enter__(self):
         try:
             WINDOW_SLOTS.acquire()
             self.stack.callback(WINDOW_SLOTS.release)
-            self.raw_browser = self.stack.enter_context(connected_browser('chrome'))
+            connection = self.browser_connection or connected_browser
+            self.raw_browser = self.stack.enter_context(connection('chrome'))
             contexts = [c for c in self.raw_browser.contexts if any(
                 urlsplit(p.url).hostname == 'mms.pinduoduo.com' for p in c.pages)]
             if len(contexts) != 1:
                 raise ToolError('MERCHANT_CONTEXT_AMBIGUOUS', '请保留一个已登录目标店铺的原Chrome会话。')
-            self.window = ChromeWindow(self.raw_browser, contexts[0])
+            self.window = ChromeWindow(self.raw_browser, contexts[0],operation_guard=self.operation_guard)
             self.stack.callback(self.window.close, keep_pages=True)
             self.browser, self.context = self.window.browser, self.window.context
             return self
@@ -45,10 +50,22 @@ class ExistingChromeMerchant:
         # A separate tab in the same signed-in context keeps earlier unsaved
         # forms intact, and doesn't depend on how many list tabs the user has.
         listing = self.context.new_page()
-        result = run_step(self.browser, prepared, progress=progress, list_page=listing)
+        before={p.raw for p in self.window.pages() if p.raw is not listing.raw}
+        folder=self.store.root/'merchant-evidence'/prepared['goods_id']/uuid.uuid4().hex
+        try:
+            result = run_step(self.browser, prepared, progress=progress, list_page=listing,evidence_dir=folder)
+        except Exception:
+            self.failed_pages=[p for p in self.window.pages() if p.raw not in before and p.raw is not self.window.launcher]
+            raise
         if urlsplit(listing.url).path.rstrip('/') == '/goods/goods_list':
             listing.close()  # only the throwaway list tab we just created
         return result
+
+    def discard_failed_fill(self):
+        """Called only for no-save retries, after per-attempt evidence capture."""
+        for page in self.failed_pages:
+            if not page.is_closed():page.close()
+        self.failed_pages=[]
 
     def _existing_form(self, prepared):
         # Global foreground status is not an identity when five workers run.
@@ -58,6 +75,8 @@ class ExistingChromeMerchant:
     def perform(self, mode, plan, *, progress, guard):
         goods_id = plan['goods_id']
         guard()
+        if not self.raw_browser.is_connected():
+            raise ToolError('CDP_CONNECTION_FAILED', '原Chrome连接已断开，本批停止；重新发起任务时再连接，没有自动重放操作。')
         if mode == 'verify':
             return verify_browser_draft(self.context, self.store, plan['local_draft_id'])
         prepared = prepare_product(self.store.root, goods_id, self.store_name, edited=True, require_assets=False)
@@ -69,7 +88,6 @@ class ExistingChromeMerchant:
         guard()
         if mode == 'check':
             page = self._existing_form(prepared)
-            page.bring_to_front()
             return preflight(page, prepared, self.store)
         if mode == 'fill':
             result = self._fill(prepared, progress)

@@ -26,12 +26,13 @@ def create_server(service,port=8877):
 
         def log_message(self,*args):pass
 
-        def response(self,status,body,content_type='application/json; charset=utf-8'):
+        def response(self,status,body,content_type='application/json; charset=utf-8',download=False):
             if not isinstance(body,bytes):body=json.dumps(body,ensure_ascii=False).encode('utf-8')
             self.send_response(status)
             self.send_header('Content-Type',content_type)
             self.send_header('Content-Length',str(len(body)))
             self.send_header('Cache-Control','no-store')
+            if download:self.send_header('Content-Disposition','attachment; filename="PddWorkbench.exe"')
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('Referrer-Policy','no-referrer')
             self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://img.pddpic.com data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -57,10 +58,18 @@ def create_server(service,port=8877):
                 if path=='/':
                     body=(STATIC/'index.html').read_text(encoding='utf-8').replace('__LOCAL_SESSION_TOKEN__',token)
                     return self.response(200,body.encode('utf-8'),'text/html; charset=utf-8')
-                if path in {'/app.js','/style.css'}:
+                if path in {'/app.js','/license.js','/style.css'}:
                     return self.response(200,(STATIC/path[1:]).read_bytes(),
                                          'text/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
                 if path=='/api/state':return self.response(200,service.state())
+                if path=='/api/license/status':return self.response(200,service.license_status())
+                if path=='/api/license/download':
+                    manager=service.license_manager
+                    if not manager or not manager.status()['can_issue']:
+                        raise ToolError('LICENSE_ISSUER_REQUIRED','仅卖方管理版可以下载买家程序。')
+                    if not manager.package or not manager.package.is_file():
+                        raise ToolError('PACKAGE_NOT_READY','买家程序尚未打包，请先运行打包脚本。')
+                    return self.response(200,manager.package.read_bytes(),'application/octet-stream',download=True)
                 if path.startswith('/api/products/'):
                     return self.response(200,service.product(path.removeprefix('/api/products/')))
                 self.response(404,{'error':'NOT_FOUND','message':'没有找到这个页面。'})
@@ -76,15 +85,22 @@ def create_server(service,port=8877):
                 body=json.loads(self.rfile.read(length))
                 if not isinstance(body,dict):raise ToolError('JSON_REQUIRED','请求必须为对象。')
                 path=urlsplit(self.path).path
-                if path=='/api/collect':result=service.collect(body.get('urls'),body.get('source','external'))
+                exempt=path in {'/api/license/activate','/api/license/issue'} or (path.startswith('/api/jobs/') and path.endswith('/cancel'))
+                if not exempt:service.require_license()
+                if path in {'/api/license/activate','/api/license/issue'}:
+                    manager=service.license_manager
+                    if not manager:raise ToolError('LICENSE_UNAVAILABLE','当前环境未配置授权。')
+                    result=manager.activate(body.get('code')) if path.endswith('/activate') else manager.issue(body.get('expires_at'))
+                elif path=='/api/license/shop':result=service.configure_shop(body.get('store_name'))
+                elif path=='/api/collect':result=service.collect(body.get('urls'))
                 elif path=='/api/edits/preview':result=service.preview_edits(body.get('goods_ids'),body.get('rules'))
                 elif path=='/api/edits/apply':result=service.apply_edits(body.get('preview_id'))
                 elif path=='/api/edits/reset':result=service.reset_edits(body.get('goods_ids'))
                 elif path=='/api/drafts/preview':result=service.preview_drafts(body.get('goods_ids'),body.get('shipping',''),body.get('dispatch',''))
                 elif path=='/api/drafts/commit':result=service.commit_drafts(body.get('preview_id'),body.get('confirmed'))
+                elif path=='/api/products/delete':result=service.delete_products(body.get('goods_ids'),body.get('confirmed'))
                 elif path=='/api/merchant/preview':result=service.preview_merchant(body.get('goods_ids'),body.get('mode'),body.get('authorize',False))
                 elif path=='/api/merchant/commit':result=service.commit_merchant(body.get('preview_id'),body.get('confirmed'))
-                elif path=='/api/verify':result=service.queue_verify(body.get('goods_ids'))
                 elif path=='/api/browser/settings':
                     from .browser import launch_options
                     from .browser_attach import open_chrome_connection_settings
@@ -97,7 +113,7 @@ def create_server(service,port=8877):
                 else:return self.response(404,{'error':'NOT_FOUND','message':'没有找到这个操作。'})
                 self.response(200,result)
             except (ToolError,ValueError,TypeError) as error:
-                self.response(400,{'error':getattr(error,'code','INVALID_INPUT'),
+                self.response(403 if getattr(error,'code','') in {'LICENSE_REQUIRED','LICENSE_EXPIRED'} else 400,{'error':getattr(error,'code','INVALID_INPUT'),
                                    'message':str(error) if isinstance(error,ToolError) else '输入内容不正确，请检查后再试。'})
             except Exception:self.response(500,{'error':'INTERNAL_ERROR','message':'操作失败，请查看本机运行记录。'})
 
@@ -106,10 +122,21 @@ def create_server(service,port=8877):
     return server
 
 
+def open_workbench(url):
+    import subprocess
+    from .browser import launch_options
+    try:
+        subprocess.Popen([launch_options({})['executable_path'],url],stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,shell=False)
+    except (OSError,ToolError):print('请在Chrome地址栏打开上面的本机地址。',flush=True)
+
+
 def main(argv=None):
+    import sys
+    from .licensing import default_data,create_manager
     parser=argparse.ArgumentParser(description='拼多多本地H5工作台')
-    parser.add_argument('--data',default=str(Path(__file__).resolve().parent.parent/'data'))
-    parser.add_argument('--port',type=int,default=8877)
+    parser.add_argument('--data',default=str(default_data()))
+    parser.add_argument('--port',type=int,default=8878 if getattr(sys,'frozen',False) else 8877)
     parser.add_argument('--no-open',action='store_true')
     args=parser.parse_args(argv)
     # A second double-click must not mark an already-running service's jobs as
@@ -120,8 +147,17 @@ def main(argv=None):
             with socket.socket() as probe:probe.bind(('127.0.0.1',args.port))
         except OSError:
             print(f'端口{args.port}正在使用；工作台已启动时请直接打开http://127.0.0.1:{args.port}。',flush=True)
+            if not args.no_open:
+                import urllib.request
+                try:
+                    with urllib.request.urlopen(f'http://127.0.0.1:{args.port}/',timeout=2) as response:html=response.read(20000).decode('utf-8')
+                    if 'name="pdd-session"' in html and '<title>商品采集工作台</title>' in html:
+                        open_workbench(f'http://127.0.0.1:{args.port}')
+                except (OSError,UnicodeError):pass
             return 2
-    service=WebService(args.data)
+    manager=create_manager(args.data)
+    config=Path(args.data)/'config.local.json' if getattr(sys,'frozen',False) else None
+    service=WebService(args.data,config,license_manager=manager)
     try:
         server=create_server(service,args.port)
     except OSError:
@@ -131,12 +167,7 @@ def main(argv=None):
     url=f'http://127.0.0.1:{server.server_port}'
     print(f'本地工作台：{url}\n仅保存草稿，不正式发布。关闭服务请按Ctrl+C。',flush=True)
     if not args.no_open:
-        import subprocess
-        from .browser import launch_options
-        try:
-            subprocess.Popen([launch_options({})['executable_path'],url],stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,shell=False)
-        except (OSError,ToolError):print('请在Chrome地址栏打开上面的本机地址。',flush=True)
+        open_workbench(url)
     try:server.serve_forever(poll_interval=.25)
     except KeyboardInterrupt:pass
     finally:

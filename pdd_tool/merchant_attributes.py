@@ -4,6 +4,9 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
+from contextlib import suppress
+
+from playwright.sync_api import Error as PlaywrightError
 
 from .core import ToolError
 from .ui_guard import ui_operation
@@ -23,6 +26,10 @@ def value_key(value, name):
         return 'apple/苹果'
     if name == '适用型号' and text.startswith('苹果iphone'):
         text = text[2:]
+    elif name == '适用型号' and re.fullmatch(r'苹果(?:[1-9]\d?|x|xr|xs|se)(?:plus|pro|max|promax|air)?', text):
+        # Accept an unambiguous SKU spelling when no source attribute exists.
+        # A combined option such as 苹果7PLUS/苹果8PLUS remains unmatched.
+        text = 'iphone' + text[2:]
     return text
 
 
@@ -38,12 +45,38 @@ def selected_values(item, multiple):
     return [t.strip() for t in text if t.strip() and t.strip() not in {'请选择', '请输入品牌名称搜索'}]
 
 
-def open_options(page, item, field):
+def click_attribute_element(page, target, name, *, option_value=None):
+    """Click one verified attribute element without animation-frame waits."""
+    if target.count() != 1:
+        raise ToolError('ATTRIBUTE_CLICK_AMBIGUOUS', f'属性“{name}”的点击目标不唯一或不存在。')
+    handle = target.element_handle(timeout=4000)
+    if handle is None:
+        raise ToolError('ATTRIBUTE_CLICK_UNAVAILABLE', f'属性“{name}”的点击目标已消失。')
+    try:
+        text = handle.inner_text().strip()
+        if option_value is not None and value_key(text, name) != value_key(option_value, name):
+            raise ToolError('ATTRIBUTE_OPTION_CHANGED', f'属性“{name}”的候选“{option_value}”已经变化，未点击。')
+        clicked = handle.evaluate('''(el,expectedText)=>{
+          if(!el.isConnected || (el.innerText||'').trim()!==expectedText)return false;
+          const style=getComputedStyle(el);
+          if(!el.getClientRects().length || style.visibility!=='visible' ||
+             el.closest(':disabled,[disabled],[aria-disabled="true"],[data-disabled="true"]'))return false;
+          el.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});
+          el.click();return true;
+        }''', text)
+        if not clicked:
+            raise ToolError('ATTRIBUTE_CLICK_UNAVAILABLE', f'属性“{name}”的目标不可见、已禁用或已变化，未点击。')
+        page.wait_for_timeout(1000)
+    finally:
+        handle.dispose()
+
+
+def open_options(page, item, field, name):
     header = item.locator('[data-testid="beast-core-select-header"]:visible')
-    if header.count() == 1:
-        header.click(timeout=4000)
-    else:
-        field.click(timeout=4000)
+    if header.count() > 1:
+        raise ToolError('ATTRIBUTE_CLICK_AMBIGUOUS', f'属性“{name}”存在多个下拉入口，未点击。')
+    target = header if header.count() == 1 else field
+    click_attribute_element(page, target, name)
 
 
 def close_options(field, multiple):
@@ -105,6 +138,8 @@ def fill_attribute(page, item, name, values):
     if fields.count() != 1:
         raise ToolError('ATTRIBUTE_CONTROL_MISSING', f'属性“{name}”没有唯一选择框。')
     field = fields
+    if not field.is_enabled():
+        raise ToolError('ATTRIBUTE_CONTROL_DISABLED', f'属性“{name}”的选择框已禁用，未点击。')
     multiple = bool(item.locator('[class*="ST_selectValueMultiple_"]').count()
                     or item.locator('[aria-multiselectable="true"]').count()
                     or name == '适用型号')
@@ -112,18 +147,22 @@ def fill_attribute(page, item, name, values):
         raise ToolError('ATTRIBUTE_MULTIPLE_UNSUPPORTED', f'属性“{name}”有多个原值，页面尚未确认支持多选。')
     missing = []
     unmatched_options = {}
+    uncommitted_query = False
     try:
         if not multiple:
             field.blur(timeout=1000)
         started = time.monotonic()
+        # Opening and selecting each value now waits one second per click.
+        # A fixed 60s cap would interrupt a normal 31-model selector.
+        budget = max(60, len(values) * 3 + 10)
         for index, value in enumerate(values):
-            if time.monotonic() - started > 60:
+            if time.monotonic() - started > budget:
                 missing.extend(values[index:])
                 break
             chosen = {value_key(v, name) for v in selected_values(item, multiple)}
             if value_key(value, name) in chosen:
                 continue
-            open_options(page, item, field)
+            open_options(page, item, field, name)
             option = None
             typed_search = False
             deadline = time.monotonic() + 2
@@ -137,6 +176,7 @@ def fill_attribute(page, item, name, values):
                 # that input only; do not type into unrelated page controls.
                 field.fill(value, timeout=3000)
                 typed_search = True
+                uncommitted_query = True
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     option = matching_option(page, value, name)
@@ -150,12 +190,13 @@ def fill_attribute(page, item, name, values):
                 if typed_search:
                     # Leave no unselected query looking like a chosen value.
                     field.fill('', timeout=1000)
+                    uncommitted_query = False
                 close_options(field, multiple)
                 continue
             # Re-check tags immediately before clicking: clicking a selected
             # option again would deselect it in a multi-select.
             if typed_search or value_key(value, name) not in {value_key(v, name) for v in selected_values(item, multiple)}:
-                option.click(timeout=4000)
+                click_attribute_element(page, option, name, option_value=value)
                 if not multiple:
                     # A search query is not a selection. A single-select must
                     # accept the click and close its option before readback.
@@ -167,6 +208,7 @@ def fill_attribute(page, item, name, values):
                 if value_key(value, name) in {value_key(v, name) for v in selected_values(item, multiple)}:
                     ready_since = ready_since or time.monotonic()
                     if time.monotonic() - ready_since >= 0.3:
+                        uncommitted_query = False
                         break
                 else:
                     ready_since = None
@@ -184,7 +226,9 @@ def fill_attribute(page, item, name, values):
                 'unmatched_visible_options': unmatched_options,
                 'control_evidence': control_evidence(item) if missing or extra else None}
     finally:
-        # Clear only the search term in a multi-select, preserving selected tags.
-        if multiple and field.get_attribute('readonly') is None:
-            field.fill('', timeout=1000)
-        close_options(field, multiple)
+        # Preserve selected multi-select tags, and never let an uncommitted
+        # search query look like a selected single value on the next attempt.
+        with suppress(PlaywrightError):
+            if (multiple or uncommitted_query) and field.get_attribute('readonly') is None:
+                field.fill('', timeout=1000)
+            close_options(field, multiple)

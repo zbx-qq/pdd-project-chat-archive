@@ -229,7 +229,6 @@ def save_current_draft(page, prepared, store, progress=None, *, timeout_seconds=
     empty = listing.locator('.draft-container').get_by_text('暂无相关草稿', exact=True)
     if empty.count() != 1 or not empty.is_visible():
         raise ToolError('DRAFT_BASELINE_UNCONFIRMED', '未确认筛选后的草稿箱为空，未保存。')
-    page.bring_to_front()
     before = preflight(page, prepared, store)
     if before['problems']:
         raise ToolError('DRAFT_PRECHECK_BLOCKED', '；'.join(p['message'] for p in before['problems']))
@@ -323,7 +322,6 @@ def verify_browser_draft(context, store, local_id):
         raise ToolError('DRAFT_REOPEN_ACCESS_STOPPED', '重新打开草稿时遇到登录或访问限制。')
     if page.url != url:
         raise ToolError('DRAFT_REOPEN_IDENTITY_CHANGED', '重新打开后的地址与草稿记录不一致。')
-    page.bring_to_front()
     page.locator('#goods_create input[placeholder^="商品标题组成"]').wait_for(state='visible', timeout=15000)
     actual = field_snapshot(page, prepared)
     differences = {name: {'expected': value, 'actual': actual.get(name)}

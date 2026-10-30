@@ -21,6 +21,7 @@ from pdd_tool.core import ToolError, now, write_json
 from pdd_tool.merchant_fill import fill_product, prepare_product
 from pdd_tool.attribute_refresh import refresh_attributes
 from pdd_tool.merchant_attribute_step import run_attribute_step
+from pdd_tool.diagnostics import diagnostic_folder, diagnostic_scope
 
 
 GOODS_LIST = "https://mms.pinduoduo.com/goods/goods_list?msfrom=mms_sidenav&activeKeyNew=key_7"
@@ -89,74 +90,117 @@ def named_item(page, selector, name):
 
 
 def click_category_item(locator, name):
-    locator.wait_for(state="visible", timeout=20000)
-    if locator.count() != 1:
-        raise ToolError("CATEGORY_ITEM_AMBIGUOUS", f"类目“{name}”没有唯一匹配，已停止。")
+    deadline = time.monotonic()+15
+    while locator.count() == 0 and time.monotonic() < deadline:
+        locator.page.wait_for_timeout(100)
+    count = locator.count()
+    if count != 1:
+        code = 'CATEGORY_ITEM_MISSING' if count == 0 else 'CATEGORY_ITEM_AMBIGUOUS'
+        raise ToolError(code, f"类目“{name}”有{count}个可见匹配，已停止。")
     print(f"选择类目：{name}", flush=True)
     locator.click(timeout=20000)
+    locator.page.wait_for_timeout(1000)
 
 
-def choose_phone_case_category(page):
+def choose_phone_case_category(page, on_form_wait=None):
     staple = named_item(page, ".staple-name-container .staple-name", "数码电器")
     staple.wait_for(state="visible", timeout=20000)
     if staple.count() != 1:
         raise ToolError("CATEGORY_ITEM_AMBIGUOUS", "“数码电器”入口不唯一，已停止。")
-    # This heading toggles its group. Clicking an already active heading could
-    # collapse it, so preserve the supplied active/expanded state.
-    if "active" in (staple.get_attribute("class") or "").split():
-        print("数码电器已展开，继续选择下级类目。", flush=True)
-    else:
-        click_category_item(staple, "数码电器")
-    click_category_item(named_item(page, ".level-one-container .c-name", "3C数码配件"), "3C数码配件")
-    click_category_item(named_item(page, "li.content-cat .c-name", "手机配件"), "手机配件")
-    click_category_item(named_item(page, "li.content-cat .c-name", "手机保护套/壳"), "手机保护套/壳")
+    group = page.locator('.staple-category-container').filter(has=staple)
+    if group.count() != 1:
+        raise ToolError('CATEGORY_GROUP_AMBIGUOUS', '没有唯一的数码电器类目分组，停止选择。')
+    first = group.locator('.level-one-container li#selectedCate2933 .c-name:visible').filter(
+        has_text=re.compile(r'^\s*3C数码配件\s*$'))
+    # Restore expansion checks; every actual click also waits one second in
+    # click_category_item, including the final category confirmation.
+    deadline=time.monotonic()+12; clicks=0; last_click=-10; ready_since=None
+    while time.monotonic()<deadline:
+        shown=first.count()==1
+        if shown:
+            ready_since=ready_since or time.monotonic()
+            if time.monotonic()-ready_since>=.2:break
+        else:
+            ready_since=None
+            collapsed=group.evaluate("""el=>{
+              const ul=el.querySelector('.level-one-container');
+              return !!el.querySelector('[data-testid="beast-core-icon-down-circle"]') ||
+                !!ul&&(ul.hidden||ul.classList.contains('hidden'));
+            }""")
+            if collapsed and clicks<2 and time.monotonic()-last_click>=1:
+                click_category_item(staple,'数码电器');clicks+=1;last_click=time.monotonic()
+        page.wait_for_timeout(50)
+    click_category_item(first, "3C数码配件")
+    click_category_item(named_item(page, "li.content-cat#selectedCate2946 .c-name", "手机配件"), "手机配件")
+    click_category_item(named_item(page, "li.content-cat#selectedCate3045 .c-name", "手机保护套/壳"), "手机保护套/壳")
 
-    # Verify the exact leaf supplied by the user before confirming the category.
     selected = page.locator("li.content-cat.selected#selectedCate3045").filter(
         has=named_item(page, ".c-name", "手机保护套/壳")
     )
     selected.wait_for(state="visible", timeout=10000)
     confirm = named_item(page, 'button[data-e2e-id="e2e-publish-button"]', "确认发布该类商品")
     before_pages = list(page.context.pages)
-    click_category_item(confirm, "确认发布该类商品")
-
-    # Confirm arrival using actual form controls, rather than inventing a URL
-    # for the next page or accepting a URL change alone as success.
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        candidates = []
-        for candidate in page.context.pages:
-            if (candidate is not page and candidate in before_pages) or not is_merchant_path(candidate.url):
-                continue
-            title = candidate.locator('input[placeholder^="商品标题组成"]:visible')
-            save = candidate.get_by_role("button", name="保存草稿", exact=True)
-            if title.count() == 1 and save.count() == 1 and save.is_visible():
-                candidates.append(candidate)
-        if len(candidates) == 1:
-            candidates[0].bring_to_front()
-            return {"status": "product_form_opened", "category_path": CATEGORY_PATH,
-                    "selected_leaf_id": "3045", "destination_path": urlsplit(candidates[0].url).path,
-                    "product_fields_filled": False}, candidates[0]
-        if len(candidates) > 1:
-            raise ToolError("PRODUCT_FORM_AMBIGUOUS", "出现多个商品填写页，已停止后续操作。")
-        page.wait_for_timeout(200)
-    raise ToolError("PRODUCT_FORM_UNCONFIRMED", "已确认类目，但没有检测到商品标题框和保存草稿按钮。程序已停止，不会重复点击确认。")
-
-
-def capture_fill_failure(page):
-    """User-run diagnostics for the new form; no cookies or browser storage."""
-    folder = Path(__file__).resolve().parent / "data/merchant-step1"
+    opened=[]
+    def popup(candidate):opened.append(candidate)
+    page.on('popup',popup)
     try:
-        evidence = page.locator('#goods_create').evaluate("""root=>({
+        click_category_item(confirm,'确认发布该类商品')
+        if on_form_wait:on_form_wait()
+        deadline=time.monotonic()+30
+        observed=[]
+        while time.monotonic()<deadline:
+            candidates=[];observed=[]
+            pages=list(page.context.pages)
+            for candidate in opened:
+                if candidate not in pages:pages.append(candidate)
+            for candidate in pages:
+                if candidate.is_closed() or (candidate is not page and candidate in before_pages):continue
+                if not is_merchant_path(candidate.url):continue
+                title=candidate.locator('input[placeholder^="商品标题组成"]:visible')
+                save=candidate.get_by_role('button',name='保存草稿',exact=True)
+                observed.append({'path':urlsplit(candidate.url).path,'title_count':title.count(),
+                                 'save_count':save.count()})
+                if title.count()==1 and save.count()==1 and save.is_visible():candidates.append(candidate)
+            if len(candidates)==1:
+                return {'status':'product_form_opened','category_path':CATEGORY_PATH,'selected_leaf_id':'3045',
+                        'destination_path':urlsplit(candidates[0].url).path,'product_fields_filled':False},candidates[0]
+            if len(candidates)>1:
+                raise ToolError('PRODUCT_FORM_AMBIGUOUS','出现多个本任务的商品填写页，已停止后续操作。')
+            page.wait_for_timeout(100)
+        folder=diagnostic_folder(Path(__file__).resolve().parent/'data/merchant-step1')
+        folder.mkdir(parents=True,exist_ok=True)
+        write_json(folder/'navigation-failure.json',{'observed_pages':observed,'popup_count':len(opened),
+                                                  'confirmation_click_count':1})
+        raise ToolError('PRODUCT_FORM_UNCONFIRMED','已确认类目，但没有确认到本商品的填写页。已记录跳转现场，没有再次点击确认。')
+    finally:page.remove_listener('popup',popup)
+
+
+
+def capture_fill_failure(page, *, goods_id=None, stage=None, error=None):
+    """User-run diagnostics for the new form; no cookies or browser storage."""
+    folder = diagnostic_folder(Path(__file__).resolve().parent / "data/merchant-step1")
+    try:
+        folder.mkdir(parents=True,exist_ok=True)
+        evidence = page.evaluate("""()=>{
+          const root=document.querySelector('#goods_create')||document;
+          return {path:location.pathname,ready:document.readyState,visibility:document.visibilityState,
+          focused:document.hasFocus(),
+          categoryLabels:Array.from(document.querySelectorAll('.c-name')).filter(el=>el.getClientRects().length)
+            .slice(0,180).map(el=>({name:el.innerText,id:el.closest('li')?.id,
+              group:el.closest('.staple-category-container')?.querySelector('.staple-name')?.innerText})),
+          categoryGroups:Array.from(document.querySelectorAll('.staple-category-container')).map(el=>({
+            heading:el.querySelector('.staple-name')?.innerText,html:el.outerHTML.slice(0,16000)})).slice(0,20),
           specifications:Array.from(root.querySelectorAll('.goods-spec-row')).map(row=>({
             type:row.querySelector('input[placeholder^="规格类型"]')?.value,
             values:Array.from(row.querySelectorAll('input[placeholder="请输入规格名称"]')).map(el=>el.value)
           })),
           headers:Array.from(root.querySelectorAll('[data-testid="beast-core-table-middle-thead"] th')).map(el=>el.innerText),
-          renderedRows:Array.from(root.querySelectorAll('[data-testid="beast-core-table-middle-tbody"]>tr')).map(row=>({
+          renderedRows:Array.from(root.querySelectorAll('[data-testid="beast-core-table-middle-tbody"]>tr')).slice(0,80).map(row=>({
             text:row.innerText,fields:Array.from(row.querySelectorAll('input')).map(el=>({value:el.value,type:el.type}))
           }))
-        })""")
+        }}""")
+        evidence.update(goods_id=goods_id,stage=stage,error_code=getattr(error,'code',type(error).__name__),
+                        error_message=str(error) if error else None)
         write_json(folder / 'fill-failure.json', evidence)
         page.screenshot(path=str(folder / 'fill-failure.png'), timeout=5000)
         print(f"已记录停止时的规格、表格和截图：{folder / 'fill-failure.json'}", flush=True)
@@ -164,12 +208,20 @@ def capture_fill_failure(page):
         print(f"未能记录填写现场：{error}", flush=True)
 
 
-def run_step(browser, prepared, progress=None, *, images_only=False, image_limit=None, list_page=None):
+def _run_step(browser, prepared, progress=None, *, images_only=False, image_limit=None, list_page=None, state=None):
     page = select_page(browser) if list_page is None else list_page
+    state['page']=page
+
+    def checkpoint(stage,message):
+        state['stage']=stage
+        if progress:
+            progress({'status':'opening_product','goods_id':prepared['goods_id'],'current_stage':stage,
+                      'message':message,'draft_saved':False,'publish_clicked':False})
+
     page.set_default_timeout(20000)
+    checkpoint('merchant_list','打开本商品的商品列表页。')
     print("1. 在原 Chrome 打开商品列表。", flush=True)
     response = page.goto(GOODS_LIST, wait_until="domcontentloaded", timeout=30000)
-    page.bring_to_front()
     if response and response.status in (401, 403, 429):
         raise ToolError("MERCHANT_ACCESS_STOPPED", "页面返回登录、权限或访问限制；已停止，没有重试点击。")
     if not is_merchant_path(page.url, "/goods/goods_list"):
@@ -181,6 +233,7 @@ def run_step(browser, prepared, progress=None, *, images_only=False, image_limit
     if button.count() != 1:
         raise ToolError("MERCHANT_BUTTON_AMBIGUOUS", "找到多个“发布新商品”按钮，停止点击。")
     original_pages = list(page.context.pages)
+    checkpoint('new_product','点击发布新商品，等待类目页。')
     print("2. 点击一次“发布新商品”。", flush=True)
     button.click(timeout=20000)
 
@@ -191,11 +244,15 @@ def run_step(browser, prepared, progress=None, *, images_only=False, image_limit
                       if (candidate is page or candidate not in original_pages)
                       and is_merchant_path(candidate.url, "/goods/category")]
         if len(candidates) == 1:
+            state['page']=candidates[0]
             candidates[0].wait_for_load_state("domcontentloaded", timeout=15000)
-            candidates[0].bring_to_front()
             print("3. 检查可选的品质退款率弹窗，最多等待5秒。", flush=True)
+            checkpoint('quality_notice','检查可选的品质提示。')
             quality_notice = dismiss_quality_notice(candidates[0])
-            selection, form_page = choose_phone_case_category(candidates[0])
+            checkpoint('category_select','选择本商品的手机保护套/壳类目。')
+            selection, form_page = choose_phone_case_category(candidates[0],
+                on_form_wait=lambda:checkpoint('product_form','确认类目后，等待本商品的填写页。'))
+            state['page']=form_page
             base = {**selection, "button": "发布新商品", "new_product_button_click_count": 1,
                     "quality_notice": quality_notice, "draft_saved": False, "publish_clicked": False,
                     "checked_at": now()}
@@ -206,11 +263,7 @@ def run_step(browser, prepared, progress=None, *, images_only=False, image_limit
                               "product_fields_filled": bool(report.get("completed")),
                               "all_required_fields_complete": False})
 
-            try:
-                filled = fill_product(form_page, prepared, progress=filled_progress, images_only=images_only, image_limit=image_limit)
-            except Exception:
-                capture_fill_failure(form_page)
-                raise
+            filled = fill_product(form_page, prepared, progress=filled_progress, images_only=images_only, image_limit=image_limit)
             return {**base, "status": filled["status"], "fill": filled,
                     "product_fields_filled": bool(filled.get("completed")),
                     "all_required_fields_complete": False}
@@ -218,6 +271,31 @@ def run_step(browser, prepared, progress=None, *, images_only=False, image_limit
             raise ToolError("MERCHANT_DESTINATION_AMBIGUOUS", "点击后出现多个类目页面，已停止后续操作。")
         page.wait_for_timeout(200)
     raise ToolError("MERCHANT_TRANSITION_UNCONFIRMED", "已点击一次，但没有确认进入类目选择页。请查看 Chrome；程序不会自动再点。")
+
+
+def run_step(browser, prepared, progress=None, *, images_only=False, image_limit=None, list_page=None, evidence_dir=None):
+    folder=Path(evidence_dir) if evidence_dir else Path(__file__).resolve().parent/'data/merchant-step1'
+    state={};latest={}
+
+    def emit(report):
+        latest.clear();latest.update(report);latest['evidence_dir']=str(folder)
+        if progress:progress(dict(latest))
+
+    with diagnostic_scope(folder):
+        try:
+            result=_run_step(browser,prepared,progress=emit,images_only=images_only,
+                             image_limit=image_limit,list_page=list_page,state=state)
+            return {**result,'evidence_dir':str(folder)}
+        except Exception as error:
+            fill=latest.get('fill',latest)
+            if state.get('page') is not None:
+                capture_fill_failure(state['page'],goods_id=prepared['goods_id'],
+                                     stage=fill.get('current_stage',state.get('stage')),error=error)
+            if not latest.get('fill'):
+                latest.update(status='not_completed',error_code=getattr(error,'code',type(error).__name__),
+                              error_message=str(error))
+            if latest and progress:progress(dict(latest))
+            raise
 
 
 def main(argv=None):

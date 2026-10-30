@@ -40,6 +40,17 @@ class MerchantBatchTests(unittest.TestCase):
         self.assertIs(fill.call_args.kwargs['list_page'], self.adapter.context.new_page.return_value)
         save.assert_not_called(); download.assert_not_called()
 
+    def test_disconnected_browser_stops_before_fill_save_or_verify(self):
+        self.adapter.raw_browser.is_connected.return_value=False
+        with patch('merchant_step1.run_step') as fill, \
+             patch('pdd_tool.merchant_batch.save_current_draft') as save, \
+             patch('pdd_tool.merchant_batch.verify_browser_draft') as verify:
+            for mode in ['fill','check','save','verify']:
+                with self.subTest(mode=mode),self.assertRaises(ToolError) as error:
+                    self.adapter.perform(mode,{'goods_id':'999001'},progress=self.progress,guard=self.guard)
+                self.assertEqual(error.exception.code,'CDP_CONNECTION_FAILED')
+            fill.assert_not_called();save.assert_not_called();verify.assert_not_called()
+
     def test_missing_assets_download_before_strict_preparation(self):
         missing = {**self.prepared, 'missing_asset_urls': ['https://img.pddpic.com/test.png']}
         with patch('pdd_tool.merchant_batch.prepare_product', side_effect=[missing, self.prepared]), \

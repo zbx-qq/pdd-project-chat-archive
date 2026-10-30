@@ -6,6 +6,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright, expect
 
@@ -35,18 +36,29 @@ class ParallelBatchTests(unittest.TestCase):
     def tearDown(self):
         self.service.close();self.temp.cleanup()
 
-    def test_fifty_accepted_fifty_one_rejected_for_every_entry(self):
-        self.assertEqual(selected_ids(self.ids[:50]),self.ids[:50])
+    def test_ten_accepted_eleven_rejected_for_every_entry(self):
+        self.assertEqual(selected_ids(self.ids[:10]),self.ids[:10])
         entries=[lambda ids:selected_ids(ids),lambda ids:self.service.preview_edits(ids,{}),
-                 self.service.reset_edits,self.service.queue_verify]
-        entries += [lambda ids,mode=mode:self.service.preview_merchant(ids,mode) for mode in ['fill','check','save']]
+                 self.service.reset_edits,lambda ids:self.service.delete_products(ids,True)]
+        entries += [lambda ids,mode=mode:self.service.preview_merchant(ids,mode) for mode in ['fill','save']]
         for entry in entries:
-            with self.subTest(entry=entry),self.assertRaises(ToolError):entry(self.ids)
-        urls=['https://mobile.yangkeduo.com/goods.html?goods_id='+i for i in self.ids]
+            with self.subTest(entry=entry),self.assertRaises(ToolError):entry(self.ids[:11])
+        urls=['https://mobile.yangkeduo.com/goods.html?goods_id='+i for i in self.ids[:11]]
         with self.assertRaises(ToolError):self.service.collect(urls)
-        self.assertEqual(self.service.collect(urls[:50])['item_count'],50)
+        self.assertEqual(self.service.collect(urls[:10])['item_count'],10)
         self.assertEqual(self.service.capabilities()['max_windows'],5)
-        self.assertEqual(self.service.capabilities()['max_batch'],50)
+        self.assertEqual(self.service.capabilities()['max_batch'],10)
+
+    def test_legacy_previews_over_ten_cannot_apply_or_queue(self):
+        with patch('pdd_tool.web_service.MAX_BATCH',50):
+            edits=self.service.preview_edits(self.ids[:11],{'stock':7})
+            merchant=self.service.preview_merchant(self.ids[:11],'fill')
+        with self.assertRaises(ToolError):self.service.apply_edits(edits['preview_id'])
+        with self.assertRaises(ToolError):self.service.commit_merchant(merchant['preview_id'],True)
+        self.assertTrue(self.service.queue.empty())
+        with self.service.store() as store:
+            self.assertEqual(store.db.execute('SELECT count(*) FROM products WHERE edited_json IS NOT NULL').fetchone()[0],0)
+            self.assertEqual(store.db.execute('SELECT count(*) FROM web_jobs').fetchone()[0],0)
 
     def test_five_running_and_one_vacancy_backfills_without_sharing_threads(self):
         first_five=threading.Event();sixth=threading.Event();release=threading.Event()
@@ -72,7 +84,7 @@ class ParallelBatchTests(unittest.TestCase):
                 with lock:active-=1
                 return {'fill':{'pending':[],'goods_id':plan['goods_id']}}
         self.service.merchant_factory=Adapter
-        preview=self.service.preview_merchant(self.ids[:50],'fill')
+        preview=self.service.preview_merchant(self.ids[:10],'fill')
         queued=self.service.commit_merchant(preview['preview_id'],True)
         with ThreadPoolExecutor(max_workers=1) as runner:
             future=runner.submit(self.service.run_job,queued['job_id'])
@@ -80,7 +92,7 @@ class ParallelBatchTests(unittest.TestCase):
                 self.assertTrue(first_five.wait(10))
                 job=self.service.state()['jobs'][0]
                 self.assertEqual(sum(i['state']=='running' for i in job['items']),5)
-                self.assertEqual(sum(i['state']=='queued' for i in job['items']),45)
+                self.assertEqual(sum(i['state']=='queued' for i in job['items']),5)
                 self.assertFalse(sixth.is_set())
                 permits.release()
                 self.assertTrue(sixth.wait(10))
@@ -89,8 +101,8 @@ class ParallelBatchTests(unittest.TestCase):
                 release.set();permits.release(5)
             future.result(timeout=20)
         self.assertEqual(peak,5)
-        self.assertEqual(set(seen),set(self.ids[:50]))
-        self.assertEqual(len(seen),50)
+        self.assertEqual(set(seen),set(self.ids[:10]))
+        self.assertEqual(len(seen),10)
         job=self.service.state()['jobs'][0]
         self.assertTrue(all(i['state']=='filled' for i in job['items']))
         for item in job['items']:self.assertEqual(item['goods_id'],item['result']['fill']['goods_id'])
@@ -108,16 +120,16 @@ class ParallelBatchTests(unittest.TestCase):
                 progress({'save_click_dispatched':True,'status':'submitting'})
                 raise ToolError('DRAFT_RESULT_UNKNOWN','合成测试保存结果不明')
         self.service.merchant_factory=Adapter
-        preview=self.service.preview_merchant(self.ids[:50],'save')
+        preview=self.service.preview_merchant(self.ids[:10],'save')
         queued=self.service.commit_merchant(preview['preview_id'],True)
         self.service.run_job(queued['job_id'])
         self.assertEqual(len(calls),5)
         job=self.service.state()['jobs'][0]
-        self.assertEqual(sum(i['state']=='blocked' for i in job['items']),45)
+        self.assertEqual(sum(i['state']=='blocked' for i in job['items']),5)
         self.assertEqual(sum(i['state']=='failed' for i in job['items']),5)
         self.assertFalse(any(i['state'] in ['running','queued'] for i in job['items']))
 
-    def test_collection_also_uses_five_thread_owned_sessions_for_fifty_items(self):
+    def test_collection_also_uses_five_thread_owned_sessions_for_ten_items(self):
         barrier=threading.Barrier(5);lock=threading.Lock();calls=[];instances=[]
         class Collector(FixtureCollector):
             def __init__(adapter,store):
@@ -129,13 +141,13 @@ class ParallelBatchTests(unittest.TestCase):
                 if first:barrier.wait(timeout=10)
                 return super().collect(url,source)
         self.service.collector_factory=Collector
-        urls=['https://mobile.yangkeduo.com/goods.html?goods_id='+i for i in self.ids[:50]]
+        urls=['https://mobile.yangkeduo.com/goods.html?goods_id='+i for i in self.ids[:10]]
         queued=self.service.collect(urls)
         self.service.run_job(queued['job_id'])
         self.assertEqual(len(instances),5)
-        self.assertEqual(len(calls),50)
+        self.assertEqual(len(calls),10)
         items=self.service.state()['jobs'][0]['items']
-        self.assertEqual([i['goods_id'] for i in items],self.ids[:50])
+        self.assertEqual([i['goods_id'] for i in items],self.ids[:10])
         self.assertTrue(all(i['state']=='collected' for i in items))
 
     def test_cancelling_five_inflight_items_admits_no_sixth(self):
@@ -153,7 +165,7 @@ class ParallelBatchTests(unittest.TestCase):
                 guard()
                 raise AssertionError('must stop before saving')
         self.service.merchant_factory=Adapter
-        preview=self.service.preview_merchant(self.ids[:50],'save')
+        preview=self.service.preview_merchant(self.ids[:10],'save')
         queued=self.service.commit_merchant(preview['preview_id'],True)
         with ThreadPoolExecutor(max_workers=1) as runner:
             future=runner.submit(self.service.run_job,queued['job_id'])
@@ -165,7 +177,7 @@ class ParallelBatchTests(unittest.TestCase):
         self.assertEqual(len(calls),5)
         self.assertTrue(all(i['state']=='cancelled' for i in self.service.state()['jobs'][0]['items']))
 
-    def test_h5_select_all_caps_at_fifty_and_refuses_fifty_first(self):
+    def test_h5_selects_current_page_only_and_caps_cross_page_selection_at_ten(self):
         server=create_server(self.service,0)
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
@@ -175,18 +187,57 @@ class ParallelBatchTests(unittest.TestCase):
                     page=browser.new_page(viewport={'width':1440,'height':1000})
                     page.route('https://**/*',lambda route:route.abort())
                     page.goto(f'http://127.0.0.1:{server.server_port}')
-                    expect(page.locator('[data-select]')).to_have_count(51)
+                    expect(page.locator('[data-select]')).to_have_count(10)
+                    expect(page.locator('#page-current')).to_have_text('第 1 / 6 页 · 每页10条')
                     page.locator('#select-all').check()
-                    expect(page.locator('#selected-count')).to_have_text('已选 50 / 50 件')
-                    self.assertEqual(page.locator('[data-select]:checked').count(),50)
-                    page.locator('[data-select]:not(:checked)').first.click()
-                    expect(page.locator('#selected-count')).to_have_text('已选 50 / 50 件')
-                    expect(page.locator('#toast')).to_contain_text('最多选择50')
+                    expect(page.locator('#selected-count')).to_have_text('已选 10 / 10 件')
+                    self.assertEqual(page.locator('[data-select]:checked').count(),10)
+                    page.locator('#page-next').click()
+                    expect(page.locator('#page-current')).to_have_text('第 2 / 6 页 · 每页10条')
+                    self.assertEqual(page.locator('[data-select]:checked').count(),0)
+                    page.locator('[data-select]').first.dispatch_event('click')
+                    expect(page.locator('#selected-count')).to_have_text('已选 10 / 10 件')
+                    expect(page.locator('#toast')).to_contain_text('最多选择10')
+                    self.assertEqual(page.locator('[data-select]:checked').count(),0)
+                    page.locator('#page-prev').click()
                     unchecked_id=page.locator('[data-select]:checked').first.get_attribute('data-select')
                     page.locator(f'[data-select="{unchecked_id}"]').uncheck()
-                    next_id=page.locator('[data-select]:not(:checked)').last.get_attribute('data-select')
+                    expect(page.locator('#selected-count')).to_have_text('已选 9 / 10 件')
+                    page.locator('#page-next').click()
+                    next_id=page.locator('[data-select]').first.get_attribute('data-select')
                     page.locator(f'[data-select="{next_id}"]').check()
-                    expect(page.locator('#selected-count')).to_have_text('已选 50 / 50 件')
+                    expect(page.locator('#selected-count')).to_have_text('已选 10 / 10 件')
+                finally:browser.close()
+        finally:server.shutdown();server.server_close();thread.join()
+
+    def test_h5_pagination_refresh_and_delete_last_page_without_search(self):
+        server=create_server(self.service,0)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with sync_playwright() as pw:
+                browser=pw.chromium.launch(headless=True)
+                try:
+                    page=browser.new_page(viewport={'width':1440,'height':1000})
+                    page.route('https://**/*',lambda route:route.abort())
+                    page.goto(f'http://127.0.0.1:{server.server_port}')
+                    expect(page.locator('#search')).to_have_count(0)
+                    expect(page.locator('[data-select]')).to_have_count(10)
+                    expect(page.locator('#page-prev')).to_be_disabled()
+                    page.get_by_role('button',name='第6页',exact=True).click()
+                    expect(page.locator('[data-select]')).to_have_count(1)
+                    expect(page.locator('#page-next')).to_be_disabled()
+                    with page.expect_response(lambda response:'/api/state' in response.url):
+                        page.evaluate('refresh()')
+                    expect(page.locator('#page-current')).to_have_text('第 6 / 6 页 · 每页10条')
+                    page.once('dialog',lambda dialog:dialog.accept())
+                    page.locator('[data-delete]').click()
+                    expect(page.locator('#page-current')).to_have_text('第 5 / 5 页 · 每页10条')
+                    expect(page.locator('[data-select]')).to_have_count(10)
+                    expect(page.locator('#page-next')).to_be_disabled()
+                    page.get_by_role('button',name='第1页',exact=True).click()
+                    expect(page.locator('[data-select]')).to_have_count(10)
+                    expect(page.locator('#page-current')).to_have_text('第 1 / 5 页 · 每页10条')
+                    expect(page.locator('#page-prev')).to_be_disabled()
                 finally:browser.close()
         finally:server.shutdown();server.server_close();thread.join()
 

@@ -10,10 +10,9 @@ import threading
 import time
 import uuid
 
-from playwright.sync_api import Page, Locator, ElementHandle, FileChooser
+from playwright.sync_api import Page, Locator, ElementHandle, FileChooser, Error as PlaywrightError
 
 from .core import ToolError
-from .ui_guard import UI_LOCK
 
 _CLAIMS = set()
 _CLAIM_LOCK = threading.Lock()
@@ -33,8 +32,9 @@ class FocusObject:
 
     @contextmanager
     def ui_transaction(self):
-        with UI_LOCK:
-            if not self.raw_page.is_closed(): self.raw_page.bring_to_front()
+        # Native CDP input is scoped to a page, not the desktop mouse. Lock
+        # only this worker's page; reading or filling never steals OS focus.
+        with self.owner.page_locks.setdefault(self.raw_page, threading.RLock()):
             yield
 
     def __getattr__(self, name):
@@ -42,15 +42,9 @@ class FocusObject:
         attribute = getattr(self.raw, name)
         if not callable(attribute): return self.owner.wrap(attribute, self.raw_page)
         def call(*args, **kwargs):
+            if name!='close':self.owner.operation_guard()
             args, kwargs = unwrap(args), unwrap(kwargs)
-            # Locator construction is lazy. Long network/hydration waits do not
-            # keep the focus mutex, allowing the other windows to make progress.
-            if name in {'locator','filter','nth','first','last','get_by_role','get_by_text',
-                        'get_by_label','get_by_test_id','get_by_placeholder','wait_for_timeout',
-                        'goto','wait_for_load_state','set_default_timeout','is_closed'}:
-                result = attribute(*args, **kwargs)
-            else:
-                with self.ui_transaction(): result = attribute(*args, **kwargs)
+            result = attribute(*args, **kwargs)
             return self.owner.wrap(result, self.raw_page)
         return call
 
@@ -61,7 +55,11 @@ class FocusPage(FocusObject):
         self.listeners = {}
 
     def on(self, event, callback):
-        def receive(value): callback(self.owner.wrap(value, self.raw))
+        def receive(value):
+            # Popup events prove ownership even when noopener strips the
+            # regular opener metadata or Chrome uses another native window.
+            wrapped=self.owner.adopt(value) if event=='popup' else self.owner.wrap(value,self.raw)
+            callback(wrapped)
         self.listeners[(event, callback)] = receive
         self.raw.on(event, receive)
 
@@ -91,12 +89,25 @@ class WindowBrowser:
 
 
 class ChromeWindow:
-    def __init__(self, browser, context):
+    def __init__(self, browser, context, *, operation_guard=None):
         self.raw_browser, self.raw_context = browser, context
+        self.operation_guard=operation_guard or (lambda:None)
         self.context = WindowContext(self)
         self.browser = WindowBrowser(self.context)
         self.known, self.proxies, self.claims = {}, {}, set()
         self.launcher = None
+        self.window_id = None
+        self.window_ids = set()
+        self.existing_pages = set(context.pages)
+        self.target_info, self.foreign_windows = {}, set()
+        self.page_locks = {}
+
+    def _target_info(self, page):
+        if page not in self.target_info:
+            session = self.raw_context.new_cdp_session(page)
+            try: self.target_info[page] = session.send('Target.getTargetInfo')['targetInfo']
+            finally: session.detach()
+        return self.target_info[page]
 
     def wrap(self, value, page=None):
         if isinstance(value, Page):
@@ -109,29 +120,49 @@ class ChromeWindow:
         return value
 
     def pages(self):
-        # Only explicit roots and their opener descendants belong to this task.
-        # A concurrent worker opening a matching product never enters this list.
+        # Explicit roots, opener descendants and new pages in our own native
+        # window belong to this task. noopener pages can lose Page.opener(), so
+        # use browser target ancestry/window IDs, never a matching URL alone.
         candidates = list(self.raw_context.pages)
         for _ in range(len(candidates)+1):
             added = False
             for page in candidates:
-                if id(page) in self.known: continue
-                opener = page.opener()
-                if opener is not None and id(opener) in self.known:
-                    self.adopt(page); added = True
+                if id(page) in self.known or page in self.existing_pages or page.is_closed(): continue
+                try:
+                    opener = page.opener()
+                    info = self._target_info(page)
+                    belongs = (opener is not None and id(opener) in self.known) or info.get('openerId') in self.claims
+                    if not belongs and self.window_ids and page not in self.foreign_windows:
+                        session = self.raw_context.new_cdp_session(page)
+                        try: belongs = session.send('Browser.getWindowForTarget')['windowId'] in self.window_ids
+                        finally: session.detach()
+                        if not belongs: self.foreign_windows.add(page)
+                    if belongs:
+                        self.adopt(page); added = True
+                except PlaywrightError:
+                    # Another independent worker may close its own page while
+                    # this connection inspects target metadata. Ignore that
+                    # closed foreign page, never swallow a browser disconnect.
+                    if page.is_closed() and self.raw_browser.is_connected():continue
+                    raise
             if not added: break
         return [self.wrap(p) for p in self.known.values() if not p.is_closed()]
 
     def adopt(self, page):
         page = unwrap(page)
-        session = self.raw_context.new_cdp_session(page)
-        try: target = session.send('Target.getTargetInfo')['targetInfo']['targetId']
-        finally: session.detach()
+        target = self._target_info(page)['targetId']
         with _CLAIM_LOCK:
             if target in _CLAIMS and target not in self.claims:
                 raise ToolError('WINDOW_PAGE_BUSY', '该商品页面正由另一个任务处理，未重复操作。')
             _CLAIMS.add(target); self.claims.add(target)
         self.known[id(page)] = page
+        if self.launcher is not None:
+            # Chrome can place an explicitly owned popup in a separate native
+            # window. Its descendants must still be discoverable without an
+            # opener reference; the neutral launcher is not always that window.
+            session = self.raw_context.new_cdp_session(page)
+            try: self.window_ids.add(session.send('Browser.getWindowForTarget')['windowId'])
+            finally: session.detach()
         return self.wrap(page)
 
     def _launcher(self):
@@ -145,13 +176,17 @@ class ChromeWindow:
                 try: info = target_session.send('Target.getTargetInfo')['targetInfo']
                 finally: target_session.detach()
                 if info.get('browserContextId'): params['browserContextId'] = info['browserContextId']
-            with UI_LOCK: session.send('Target.createTarget', params)
+            session.send('Target.createTarget', params)
         finally: session.detach()
         deadline = time.monotonic()+10
         while time.monotonic() < deadline:
             for page in self.raw_context.pages:
                 if page.url == url:
-                    self.launcher = page; self.known[id(page)] = page
+                    self.launcher = page
+                    self.adopt(page)
+                    target_session = self.raw_context.new_cdp_session(page)
+                    try: self.window_id = target_session.send('Browser.getWindowForTarget')['windowId']
+                    finally: target_session.detach()
                     page.set_content('<title>商品处理窗口</title><a id="new-page" target="_blank" href="about:blank">打开商品页面</a>')
                     return page
             # Dispatch CDP events on this thread's own connection.
@@ -159,24 +194,24 @@ class ChromeWindow:
         raise ToolError('WINDOW_CREATE_FAILED', '未确认到本任务的新处理窗口，没有操作其他窗口。')
 
     def new_page(self):
+        self.operation_guard()
         root = self._launcher()
         # Popups opened by this neutral owned page stay in its Chrome window.
-        # No window.open overrides or edits to merchant page scripts are used.
-        with UI_LOCK:
-            root.bring_to_front()
-            with root.expect_popup(timeout=10000) as popup:
-                root.locator('#new-page').click()
-            page = popup.value
+        # This link belongs to our own blank launcher, not the merchant page.
+        # Dispatch it once without click actionability/animation-frame waits:
+        # the launcher can remain a background tab when a retry starts.
+        with root.expect_popup(timeout=10000) as popup:
+            root.locator('#new-page').evaluate('link => link.click()', timeout=5000)
+        page = popup.value
         return self.adopt(page)
 
     def close(self, keep_pages):
         try:
-            with UI_LOCK:
-                if not keep_pages:
-                    for page in reversed(self.pages()):
-                        if not page.raw.is_closed(): page.raw.close()
-                elif self.launcher is not None and not self.launcher.is_closed():
-                    self.launcher.close()
+            if not keep_pages:
+                for page in reversed(self.pages()):
+                    if not page.raw.is_closed(): page.raw.close()
+            elif self.launcher is not None and not self.launcher.is_closed():
+                self.launcher.close()
         finally:
             with _CLAIM_LOCK:
                 _CLAIMS.difference_update(self.claims)

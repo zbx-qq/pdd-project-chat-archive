@@ -56,7 +56,7 @@ def _position(locator, top):
 
 
 def _settle(page):
-    page.evaluate("() => new Promise(resolve => {setTimeout(resolve,120);requestAnimationFrame(() => requestAnimationFrame(resolve));})")
+    page.wait_for_timeout(50)
 
 
 def scan_skus(page, max_windows=400):

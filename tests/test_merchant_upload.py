@@ -44,6 +44,26 @@ class MerchantUploadTests(unittest.TestCase):
         self.assertTrue(self.page.evaluate('receivedAfterClick'))
         self.assertEqual(changes[0]['chooser_stage'], 'opening_upload_menu')
 
+    def test_tile_opening_image_space_uses_modal_upload_without_waiting_for_root_menu(self):
+        self.page.set_content('''<div id="area">
+          <div class="uploadImgEnter" style="width:96px;height:96px"
+            onclick="document.querySelector('#picker').hidden=false">上传图片</div>
+          <div hidden><button type="button" onclick="window.rootClicked=true">本地上传
+            <input id="original" type="file" multiple style="display:none"
+              data-tracking-click-viewid="carousel_img_localfile_upload"></button></div></div>
+          <div id="picker" data-testid="beast-core-modal-inner" hidden>
+            图片空间
+            <button type="button" onclick="if(event.target.tagName!=='INPUT'){window.modalClicks=(window.modalClicks||0)+1;this.querySelector('input').click()}">
+              本地上传<input type="file" multiple style="display:none"></button>
+          </div><button type="button" onclick="window.saved=true">保存草稿</button>''')
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'requested.png';path.write_bytes(b'fixture')
+            result=choose_local_files(self.page,self.page.locator('#area'),self.page.locator('#original'),
+                                      'carousel_img_localfile_upload',[str(path)])
+        self.assertEqual(result['selected_file_count'],1)
+        self.assertEqual(self.page.evaluate('modalClicks'),1)
+        self.assertFalse(self.page.evaluate('!!(window.rootClicked||window.saved)'))
+
     def test_loading_mask_and_disappearing_text_do_not_block_parent_hover(self):
         self.page.set_content('''<style>
           .init-loading{position:fixed;inset:0;background:white;z-index:1000}

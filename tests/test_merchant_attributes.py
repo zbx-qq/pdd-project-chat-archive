@@ -2,14 +2,46 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from pdd_tool.merchant_attributes import fill_attribute, value_key
+from pdd_tool.core import ToolError
+from pdd_tool.merchant_attributes import click_attribute_element, fill_attribute, value_key
 from pdd_tool.merchant_attribute_step import run_attribute_step
-from pdd_tool.merchant_review import review_plan
+from pdd_tool.merchant_review import fill_product_attributes, review_plan
 from pdd_tool.merchant_fill import fill_sku_table
 from tests.test_merchant_adapter import virtual_fixture
 
 
 class AttributeValueTests(unittest.TestCase):
+    def test_field_failures_retry_twice_without_repeating_other_fields(self):
+        from collections import Counter
+        page=MagicMock();calls=Counter()
+        prepared={'product':{'title':'合成商品','skus':[], 'attributes':[
+            {'name':'款式','values':['全包式']}, {'name':'风格','values':['简约']}]}}
+        def select(page,item,name,values):
+            calls[name]+=1
+            if name=='风格':raise ToolError('ATTRIBUTE_CLICK_UNAVAILABLE','候选“简约”暂不可用')
+            return {'status':'selected','selected':values,'expected':values,'missing':[],'extra':[]}
+        with patch('pdd_tool.merchant_review.fill_attribute',side_effect=select):
+            result=fill_product_attributes(page,prepared,lambda p,n:object())
+        self.assertEqual(calls,{'款式':1,'风格':3})
+        self.assertEqual(result['filled'],{'款式':'全包式'})
+        self.assertEqual(result['attribute_results']['风格']['attempt_count'],3)
+        self.assertEqual(len(result['attribute_results']['风格']['attempt_errors']),3)
+        self.assertTrue(any('风格' in p and '简约' in p and '3次' in p for p in result['pending']))
+
+    def test_dependent_control_is_resolved_again_on_field_retry(self):
+        page=MagicMock();lookups=[]
+        prepared={'product':{'title':'合成商品','skus':[], 'attributes':[{'name':'适用型号','values':['合成型号']} ]}}
+        def find(page,name):
+            lookups.append(name)
+            if len(lookups)==1:raise ToolError('ATTRIBUTE_CONTROL_MISSING','型号控件尚未出现')
+            return object()
+        with patch('pdd_tool.merchant_review.fill_attribute',return_value={
+            'status':'selected','selected':['合成型号'],'expected':['合成型号'],'missing':[],'extra':[]}):
+            result=fill_product_attributes(page,prepared,find)
+        self.assertEqual(len(lookups),2)
+        self.assertEqual(result['attribute_results']['适用型号']['attempt_count'],2)
+        self.assertEqual(result['filled']['适用型号'],'合成型号')
+
     def test_attributes_only_cli_does_not_run_the_new_product_flow(self):
         import merchant_step1
         prepared = {'goods_id': '999999', 'product': {'skus': [{}]}, 'main_urls': ['main'], 'detail_urls': ['detail']}
@@ -32,6 +64,27 @@ class AttributeValueTests(unittest.TestCase):
     def test_model_matching_keeps_pro_and_pro_max_distinct(self):
         self.assertEqual(value_key('苹果iPhone16 Pro Max', '适用型号'), value_key('iPhone 16 Pro Max', '适用型号'))
         self.assertNotEqual(value_key('iPhone 16 Pro', '适用型号'), value_key('iPhone 16 Pro Max', '适用型号'))
+        self.assertEqual(value_key('苹果11PRO', '适用型号'), value_key('iPhone 11 Pro', '适用型号'))
+        self.assertEqual(value_key('苹果XSMAX', '适用型号'), value_key('iPhone XS Max', '适用型号'))
+        self.assertNotEqual(value_key('苹果11PRO', '适用型号'), value_key('iPhone 11 Pro Max', '适用型号'))
+        self.assertNotEqual(value_key('苹果7PLUS/苹果8PLUS', '适用型号'), value_key('iPhone 7 Plus', '适用型号'))
+
+    def test_explicit_source_models_are_not_replaced_by_sku_labels(self):
+        models = ['iPhone 11', 'iPhone 11 Pro', 'iPhone XS Max']
+        prepared = {'product': {'title': '合成手机壳', 'attributes': [
+            {'name': '适用品牌', 'values': ['Apple/苹果']},
+            {'name': '适用型号', 'values': models}], 'skus': []},
+            'dimensions': {'型号': ['苹果11', '苹果11PRO', '苹果XSMAX', '苹果7PLUS/苹果8PLUS']}}
+        plan = review_plan(prepared)
+        self.assertEqual(plan['attributes']['适用型号'], models)
+        self.assertEqual(plan['attribute_origins']['适用型号'], 'source_product_attribute')
+        self.assertEqual(prepared['dimensions']['型号'][0], '苹果11')
+
+    def test_sku_models_are_used_only_when_source_models_are_missing(self):
+        models = ['苹果11', '苹果11PRO']
+        plan = review_plan({'product': {'title': '合成手机壳', 'skus': []}, 'dimensions': {'型号': models}})
+        self.assertEqual(plan['attributes']['适用型号'], models)
+        self.assertEqual(plan['attribute_origins']['适用型号'], 'source_sku_models')
 
     def test_original_attributes_override_title_suggestions_and_brand_stays_separate(self):
         prepared = {'product': {'title': '合成硅胶全包手机壳', 'attributes': [
@@ -87,6 +140,69 @@ class AttributeUITests(unittest.TestCase):
 
     def tearDown(self):
         self.page.close()
+
+    def test_animated_attribute_uses_element_clicks_one_second_apart(self):
+        from playwright.sync_api import Locator
+        self.page.set_content('''<style>@keyframes move{from{transform:translateX(0)}to{transform:translateX(10px)}}
+          [data-testid="beast-core-select-header"],[role="option"]{animation:move .2s infinite alternate linear}</style>
+          <div id="item"><div data-testid="beast-core-select-header"
+          onclick="window.clicks.push(performance.now());document.querySelector('#menu').hidden=false">
+          <input readonly data-testid="beast-core-select-htmlInput"></div></div>
+          <div id="menu" role="listbox" hidden><div role="option"
+          onclick="window.clicks.push(performance.now());document.querySelector('input').value='硅胶';this.parentElement.hidden=true">硅胶</div></div>
+          <button onclick="window.saved=true">保存草稿</button><button onclick="window.published=true">提交并上架</button>
+          <script>window.clicks=[]</script>''')
+        with patch.object(Locator,'click',side_effect=AssertionError('Attribute clicks must not wait for stable frames')):
+            result=fill_attribute(self.page,self.page.locator('#item'),'保护套质地',['硅胶'])
+        clicks=self.page.evaluate('clicks')
+        self.assertEqual(result['status'],'selected')
+        self.assertEqual(len(clicks),2)
+        self.assertGreaterEqual(clicks[1]-clicks[0],950)
+        self.assertGreaterEqual(self.page.evaluate('performance.now()')-clicks[-1],950)
+        self.assertFalse(self.page.evaluate('!!(window.saved||window.published)'))
+
+    def test_attribute_click_rejects_disabled_hidden_and_duplicate_targets(self):
+        self.page.set_content('''<div data-disabled="true"><span id="disabled" onclick="window.clicked=true">硅胶</span></div>
+          <span id="hidden" style="display:none" onclick="window.clicked=true">硅胶</span>
+          <span class="duplicate">硅胶</span><span class="duplicate">硅胶</span>
+          <div id="disabled-control"><div data-testid="beast-core-select-header" onclick="window.clicked=true">
+          <input disabled data-testid="beast-core-select-htmlInput"></div></div>
+          <div id="duplicate-control"><div data-testid="beast-core-select-header" onclick="window.clicked=true">入口1</div>
+          <div data-testid="beast-core-select-header" onclick="window.clicked=true">入口2</div>
+          <input readonly data-testid="beast-core-select-htmlInput"></div>''')
+        for selector in ['#disabled','#hidden','.duplicate']:
+            with self.subTest(selector=selector),self.assertRaises(ToolError):
+                click_attribute_element(self.page,self.page.locator(selector),'保护套质地',option_value='硅胶')
+        for selector in ['#disabled-control','#duplicate-control']:
+            with self.subTest(selector=selector),self.assertRaises(ToolError):
+                fill_attribute(self.page,self.page.locator(selector),'保护套质地',['硅胶'])
+        self.assertFalse(self.page.evaluate('!!window.clicked'))
+
+    def test_partial_model_retry_preserves_selected_models_and_only_fills_missing(self):
+        self.page.set_content('''<div id="models"><div data-testid="beast-core-select-header"
+          onclick="document.querySelector('#models-menu').hidden=false"><span class="ST_selectValueMultiple_test" id="tags"></span>
+          <input readonly data-testid="beast-core-select-htmlInput"
+          onkeydown="if(event.key==='Escape')document.querySelector('#models-menu').hidden=true"></div></div>
+          <div id="models-menu" role="listbox" hidden></div>
+          <div id="style"><div data-testid="beast-core-select-header" onclick="document.querySelector('#style-menu').hidden=false">
+          <input readonly data-testid="beast-core-select-htmlInput"></div></div>
+          <div id="style-menu" role="listbox" hidden><div role="option" onclick="window.styleClicks++;document.querySelector('#style input').value='全包式';this.parentElement.hidden=true">全包式</div></div>
+          <button onclick="window.saved=true">保存草稿</button><button onclick="window.published=true">提交并上架</button>
+          <script>
+          window.modelClicks={};window.styleClicks=0;const chosen=new Set(['A']);
+          function tags(){document.querySelector('#tags').innerHTML=[...chosen].map(v=>`<span data-testid="beast-core-tagGroup-tag">${v}</span>`).join('')}
+          for(const value of ['A','B','C']){const option=document.createElement('div');option.role='option';option.textContent=value;
+          option.onclick=()=>{modelClicks[value]=(modelClicks[value]||0)+1;if(value==='C'&&modelClicks[value]===1)return;
+          if(chosen.has(value))chosen.delete(value);else chosen.add(value);tags()};document.querySelector('#models-menu').append(option)}tags();
+          </script>''')
+        prepared={'product':{'title':'合成商品','skus':[], 'attributes':[
+            {'name':'适用型号','values':['A','B','C']},{'name':'款式','values':['全包式']}]}}
+        result=fill_product_attributes(self.page,prepared,lambda p,n:p.locator('#models' if n=='适用型号' else '#style'))
+        self.assertEqual(result['attribute_results']['适用型号']['attempt_count'],2)
+        self.assertEqual(result['filled']['适用型号'],['A','B','C'])
+        self.assertEqual(self.page.evaluate('modelClicks'),{'B':1,'C':2})
+        self.assertEqual(self.page.evaluate('styleClicks'),1)
+        self.assertFalse(self.page.evaluate('!!(window.saved||window.published)'))
 
     def test_multi_select_31_models_reads_tags_and_does_not_toggle_existing_choice(self):
         models = ['iPhone 16 Pro', 'iPhone 16 Pro Max'] + [f'合成型号{i}' for i in range(29)]

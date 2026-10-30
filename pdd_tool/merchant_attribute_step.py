@@ -36,7 +36,6 @@ def find_filled_form(browser, prepared, *, prefer_active=True):
 
 def run_attribute_step(browser, prepared, progress=None):
     page = find_filled_form(browser, prepared)
-    page.bring_to_front()
     report = {'status': 'checking_attributes', 'goods_id': prepared['goods_id'],
               'draft_saved': False, 'publish_clicked': False, 'product_fields_filled': True,
               'all_required_fields_complete': False, 'completed': {}, 'pending': [], 'checked_at': now()}

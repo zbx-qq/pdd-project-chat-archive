@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from .browser import check_block, evidence, navigate, session
 from .core import ToolError, id_from_navigation, missing_fields, validate_url, write_json
 from .product_attributes import normalize_attributes
+from .product_images import clean_main_gallery
 
 
 # Read product fields only. Do not serialize rawData wholesale: it can contain
@@ -170,6 +171,7 @@ def normalize_product_state(state, expected_goods_id):
                "category_id": str(goods["category_id"]) if goods.get("category_id") is not None else None,
                "attributes": attributes, "collection_method": "project_browser_product_state_candidate_v1",
                "live_mapping_validated": False}
+    clean_main_gallery(product)
     product['attribute_capture'] = {'status': 'captured' if attributes else 'not_found',
                                   'count': len(attributes or []), 'probe': state.get('attribute_probe') or {}}
     if state.get('schema'):

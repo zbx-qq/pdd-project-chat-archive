@@ -23,6 +23,25 @@ def state_fixture():
 
 
 class ProductStateTests(unittest.TestCase):
+    def test_known_platform_service_card_is_excluded_and_audited(self):
+        state = state_fixture()
+        card = 'https://promotion.pddpic.com/promo/ddp/houtiannei/3fbe446c-5647-4c19-8865-a1f5980e7f4e.png?imageMogr2=test'
+        state['goods']['gallery'] = [f'https://images.example/main-{i}.png' for i in range(10)] + [card]
+        before = copy.deepcopy(state)
+        product = normalize_product_state(state, '999999')
+        self.assertEqual(len(product['main_images']), 10)
+        self.assertEqual(product['excluded_main_images'], [{'url': card, 'reason': 'platform_delivery_promotion_card'}])
+        self.assertEqual(state, before)
+        self.assertEqual(product['detail_images'], ['https://images.example/detail.png'])
+
+    def test_other_promotion_host_images_and_eleven_real_photos_are_retained(self):
+        state = state_fixture()
+        images = [f'https://images.example/main-{i}.png' for i in range(10)] + ['https://promotion.pddpic.com/other-real-product.png']
+        state['goods']['gallery'] = images
+        product = normalize_product_state(state, '999999')
+        self.assertEqual(product['main_images'], images)
+        self.assertNotIn('excluded_main_images', product)
+
     def test_real_fields_keep_sku_list_zero_stock_and_both_prices(self):
         product = normalize_product_state(state_fixture(), "999999")
         self.assertEqual(product['skus'][0]['stock'], 0)

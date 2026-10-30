@@ -1,0 +1,2 @@
+# Run inside the project venv on Windows, after requirements.lock.txt.
+pyinstaller==6.22.3

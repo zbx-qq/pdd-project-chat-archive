@@ -1,9 +1,8 @@
-"""Short focus transactions shared by the five original-Chrome workers."""
+"""Per-page transactions; independent pages never share an input mutex."""
 from contextlib import contextmanager
 import threading
 from functools import wraps
 
-UI_LOCK = threading.RLock()
 WINDOW_SLOTS = threading.BoundedSemaphore(5)
 
 

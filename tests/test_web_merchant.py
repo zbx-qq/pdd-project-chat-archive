@@ -10,7 +10,7 @@ from unittest.mock import patch
 from pdd_tool.core import ToolError, dumps, digest
 from pdd_tool.web_service import WebService
 from pdd_tool.web_server import create_server
-from tests.test_web import product
+from tests.test_web import product, package_product
 
 
 class FixtureMerchant:
@@ -34,8 +34,6 @@ class FixtureMerchant:
         progress({'current_stage': 'skus', 'current_skus': {'filled_count': 1, 'readback_count': 1, 'expected_count': 1}})
         if mode == 'fill':
             return {'fill': {'pending': [], 'completed': {'skus': {'readback_count': 1}}}, 'draft_saved': False, 'publish_clicked': False}
-        if mode == 'check':
-            return {'status': 'ready_for_draft_save', 'problems': [], 'draft_saved': False, 'publish_clicked': False}
         return {'verified': True, 'draft_saved': True, 'publish_clicked': False}
 
 
@@ -62,6 +60,43 @@ class WebMerchantTests(unittest.TestCase):
 
     def job(self, job_id):
         return next(j for j in self.service.state()['jobs'] if j['id'] == job_id)
+
+    def test_timeout_message_names_the_stage_and_retains_partial_counts(self):
+        from playwright.sync_api import TimeoutError
+
+        def hook(adapter, mode, plan, progress, guard):
+            progress({'fill': {'current_stage': 'skus', 'current_skus': {
+                'filled_count': 20, 'readback_count': 0, 'expected_count': 64}}})
+            raise TimeoutError('synthetic timeout')
+
+        FixtureMerchant.hook = hook
+        queued = self.queue(ids=['999001'])
+        self.service.run_job(queued['job_id'])
+        item = self.job(queued['job_id'])['items'][0]
+        self.assertEqual(item['state'], 'failed')
+        self.assertIn('填写并核对价格库存', item['message'])
+        self.assertIn('填写20', item['message'])
+        self.assertIn('0/64', item['message'])
+        self.assertIn('等待超时', item['message'])
+        self.assertEqual(item['result']['fill']['current_skus']['filled_count'], 20)
+
+    def test_package_edit_prices_are_passed_to_the_merchant_plan_per_sku(self):
+        p=package_product();p['category_id']='3045'
+        with self.service.store() as store:
+            store.save_product(p,self.temp.name)
+        preview=self.service.preview_edits(['999001'],{'spec_prices':[
+            {'goods_id':'999001','dimension':'款式','value':'单壳','group_price':'5'},
+            {'goods_id':'999001','dimension':'款式','value':'单壳+挂绳A','group_price':'7'}]})
+        self.service.apply_edits(preview['preview_id'])
+        queued=self.queue(ids=['999001']);self.service.run_job(queued['job_id'])
+        self.assertEqual(len(FixtureMerchant.calls),1)
+        mode,plan=FixtureMerchant.calls[0]
+        self.assertEqual(mode,'fill')
+        self.assertEqual(len(plan['product']['skus']),4)
+        for sku in plan['product']['skus']:
+            expected=(500,1180) if sku['specs']['款式']=='单壳' else (700,1480)
+            self.assertEqual((sku['group_price_cents'],sku['single_price_cents']),expected)
+        with self.service.store() as store:self.assertEqual(store.product('999001')['skus'][0]['group_price_cents'],1080)
 
     def test_modified_values_go_to_fill_and_source_is_unchanged(self):
         edit = self.service.preview_edits(['999001', '999002'], {'title_enabled': True, 'prefix': '修改后',
@@ -163,16 +198,39 @@ class WebMerchantTests(unittest.TestCase):
             self.assertEqual(store.require_rights('999001')['note'], 'synthetic-only')
             self.assertEqual(store.require_rights('999002')['store_name'], '合成测试店铺')
 
-    def test_verify_uses_only_recorded_url_and_filters_target_shop(self):
-        with self.service.store() as store:
-            key = self.service.capabilities()['store_id']
-            first = store.reserve_draft({'store_id': key, 'goods_id': '999001'})
-            store.draft_state(first, 'saved_unverified', 'r1', 'https://mms.pinduoduo.com/goods/goods_add/index?draft_id=r1')
-            store.reserve_draft({'store_id': 'other-shop', 'goods_id': '999002'})
-        queued = self.service.queue_verify(['999001', '999002']); self.service.run_job(queued['job_id'])
-        self.assertEqual([m for m, p in FixtureMerchant.calls], ['verify'])
-        self.assertEqual(FixtureMerchant.calls[0][1]['local_draft_id'], first)
-        self.assertEqual(self.job(queued['job_id'])['items'][1]['state'], 'failed')
+    def test_removed_modes_reject_previews_and_old_preview_submission(self):
+        for mode in ['check','verify']:
+            with self.subTest(mode=mode):
+                with self.assertRaises(ToolError) as error:
+                    self.service.preview_merchant(['999001'],mode)
+                self.assertEqual(error.exception.code,'MERCHANT_MODE_INVALID')
+                preview=self.service.preview_merchant(['999001'],'fill')
+                with self.service.store() as store:
+                    row=store.db.execute('SELECT payload_json FROM web_previews WHERE id=?',(preview['preview_id'],)).fetchone()
+                    payload=json.loads(row[0]);payload['mode']=mode
+                    store.db.execute('UPDATE web_previews SET payload_json=? WHERE id=?',(dumps(payload),preview['preview_id']));store.db.commit()
+                with self.assertRaises(ToolError) as error:
+                    self.service.commit_merchant(preview['preview_id'],True)
+                self.assertEqual(error.exception.code,'MERCHANT_MODE_INVALID')
+        self.assertFalse(self.service.state()['jobs'])
+        self.assertFalse(FixtureMerchant.calls)
+
+    def test_old_removed_jobs_cannot_reach_browser(self):
+        for mode in ['check','verify']:
+            queued=self.service._create_job('merchant_check' if mode=='check' else 'verify',
+                [{'input':'999001','goods_id':'999001'}],{'mode':mode,'plans':[]})
+            self.service.run_job(queued['job_id'])
+            item=self.job(queued['job_id'])['items'][0]
+            self.assertEqual(item['state'],'blocked')
+            self.assertEqual(item['code'],'MERCHANT_MODE_INVALID')
+        self.assertFalse(FixtureMerchant.calls)
+
+    def test_save_still_runs_with_automatic_readback(self):
+        queued=self.queue('save',['999001']);self.service.run_job(queued['job_id'])
+        item=self.job(queued['job_id'])['items'][0]
+        self.assertEqual(item['state'],'verified')
+        self.assertTrue(item['result']['verified'])
+        self.assertEqual([mode for mode,plan in FixtureMerchant.calls],['save'])
 
     def test_h5_buttons_queue_fill_without_any_save(self):
         from playwright.sync_api import sync_playwright, expect
@@ -186,6 +244,9 @@ class WebMerchantTests(unittest.TestCase):
                     page.route('https://**/*', lambda route: route.abort())
                     errors = []; page.on('pageerror', lambda error: errors.append(str(error)))
                     page.goto(f'http://127.0.0.1:{server.server_port}')
+                    expect(page.locator('#check-products, #verify')).to_have_count(0)
+                    expect(page.get_by_role('button',name='检查已填页面',exact=True)).to_have_count(0)
+                    expect(page.get_by_role('button',name='重新核验草稿',exact=True)).to_have_count(0)
                     page.locator('[data-select="999001"]').check()
                     page.locator('#fill-products').click()
                     expect(page.locator('#workflow-title')).to_have_text('批量填写 · 不保存')

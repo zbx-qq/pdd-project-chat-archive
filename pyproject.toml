@@ -7,7 +7,7 @@ name = "pdd-draft-tool"
 version = "0.1.0"
 description = "Windows local product evidence, editing and guarded draft workflow"
 requires-python = ">=3.11"
-dependencies = ["playwright>=1.50,<2"]
+dependencies = ["playwright>=1.50,<2", "cryptography>=50,<51"]
 
 [project.scripts]
 pdd-tool = "pdd_tool.cli:main"

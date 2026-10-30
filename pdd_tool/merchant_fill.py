@@ -17,12 +17,15 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
+
 from .assets import image_extension
 from .core import ToolError, now
 from .merchant_upload import choose_local_files, confirm_image_picker
 from .merchant_review import fill_review_settings
 from .merchant_spec_images import fill_spec_images
 from .ui_guard import ui_operation, ui_transaction
+from .product_images import clean_main_gallery
 
 
 BODY = '[data-testid="beast-core-table-middle-tbody"]'
@@ -50,6 +53,9 @@ def prepare_product(root, goods_id, expected_store, *, edited=False, require_ass
     if rights is None or rights["store_name"] != expected_store:
         raise ToolError("FILL_RIGHTS_MISSING", "本机素材授权记录不属于当前目标店铺。")
     product = json.loads((row["edited_json"] if edited else None) or row["source_json"])
+    # Also handle captures made before the collection filter was added.
+    # This changes only the fill plan; the saved original source stays intact.
+    clean_main_gallery(product)
     if str(product.get("category_id")) != "3045":
         raise ToolError("FILL_CATEGORY_MISMATCH", "该脚本目前只填写已确认的手机保护套/壳类目3045。")
     if not product.get("title") or not product.get("skus"):
@@ -87,8 +93,12 @@ def prepare_product(root, goods_id, expected_store, *, edited=False, require_ass
         raise ToolError("FILL_SKU_MATRIX", "来源不是完整规格组合，不能让页面生成多余SKU。")
     main_urls = list(dict.fromkeys(product.get("main_images") or []))
     detail_urls = list(dict.fromkeys(product.get("detail_images") or []))
-    if not 1 <= len(main_urls) <= 10 or not detail_urls:
-        raise ToolError("FILL_IMAGES_MISSING", "主图需1至10张，且必须有真实详情图。")
+    if not main_urls:
+        raise ToolError("FILL_IMAGES_MISSING", "没有采集到商品主图，请重新采集后再试。")
+    if len(main_urls) > 10:
+        raise ToolError("FILL_IMAGES_MISSING", f"当前有{len(main_urls)}张商品主图，最多允许10张；请先选择保留的主图。")
+    if not detail_urls:
+        raise ToolError("FILL_IMAGES_MISSING", "没有采集到商品详情图，请补齐详情图后再试。")
     files = {}
     missing_assets = []
     urls = list(dict.fromkeys(main_urls + detail_urls + [s["image_url"] for s in rows]))
@@ -138,6 +148,23 @@ def form_item(page, name):
 
 
 def upload_images(page, prepared, kind, progress=None, timeout_seconds=60):
+    from .upload_diagnostics import UploadTrace
+    with UploadTrace(page) as trace:
+        try:
+            return _upload_images(page, prepared, kind, progress, timeout_seconds)
+        except Exception as error:
+            try:
+                report=trace.save(prepared,kind,error)
+                failures=report['network_failures']
+                error.retryable_upload=(any(e.get('failed') or e.get('http_status') in {500,502,503,504} for e in failures)
+                                        and not any(e.get('http_status') in {401,403,429} for e in failures))
+                print(f"{kind}上传已停止，记录{len(report['network_failures'])}条失败请求；未自动重新上传。",flush=True)
+            except (OSError, KeyError):
+                pass
+            raise
+
+
+def _upload_images(page, prepared, kind, progress=None, timeout_seconds=60):
     main = kind == "main"
     marker = "carousel_img_localfile_upload" if main else "detail_img_localfile_upload"
     urls = prepared["main_urls" if main else "detail_urls"]
@@ -219,12 +246,55 @@ def upload_images(page, prepared, kind, progress=None, timeout_seconds=60):
 
 
 @ui_operation
+def click_spec_control(page, target):
+    """One native pointer click on a checked spec control, without a RAF gate.
+
+    The pinned element must remain visible, enabled and hit-testable. Re-read
+    after hover, keep the focus transaction, and never click through an overlay.
+    Used only for the already matched spec selector/option, never save buttons.
+    """
+    handle = unique(target, '规格选择控件').element_handle(timeout=3000)
+    if handle is None:
+        raise ToolError('FILL_SPEC_CONTROL_CHANGED', '规格选择控件已变化，停止点击。')
+    try:
+        handle.evaluate("el=>el.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'})")
+        deadline = time.monotonic()+3
+        while time.monotonic()<deadline:
+            state = handle.evaluate('''el=>{
+              const r=el.getBoundingClientRect(),s=getComputedStyle(el),x=r.x+r.width/2,y=r.y+r.height/2;
+              const hit=document.elementFromPoint(x,y);
+              return {connected:el.isConnected,disabled:el.disabled||el.getAttribute('aria-disabled')==='true',
+                visible:r.width>0&&r.height>0&&s.visibility==='visible'&&s.display!=='none',
+                clear:!!hit&&(hit===el||el.contains(hit)),x,y};
+            }''')
+            if not state['connected']:
+                raise ToolError('FILL_SPEC_CONTROL_CHANGED', '规格选择控件刷新，尚未点击。')
+            if state['disabled']:
+                raise ToolError('FILL_SPEC_CONTROL_DISABLED', '规格选择控件被禁用，尚未点击。')
+            if state['visible'] and state['clear']:
+                page.mouse.move(state['x'],state['y'])
+                point = handle.evaluate('''el=>{
+                  if(!el.isConnected)return null;
+                  const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+                  const hit=document.elementFromPoint(x,y);
+                  return hit&&(hit===el||el.contains(hit))?{x,y}:null;
+                }''')
+                if point:
+                    page.mouse.click(point['x'],point['y'])
+                    return
+            page.wait_for_timeout(75)
+        raise ToolError('FILL_SPEC_CONTROL_COVERED', '规格选择控件仍不可见或被遮挡，尚未点击。')
+    finally:
+        handle.dispose()
+
+
+@ui_operation
 def select_spec_type(page, field, name, *, allow_text_fallback=True):
     if name in FORBIDDEN_ACTIONS:
         raise ToolError("FILL_SPEC_NAME_INVALID", "提交动作不能作为规格下拉选项。")
     if field.input_value() == name:
         return
-    field.click()
+    click_spec_control(page, field)
     exact = re.compile(r"^\s*" + re.escape(name) + r"\s*$")
     candidates = [page.get_by_role("option", name=name, exact=True),
                   page.locator('[data-testid="beast-core-select-option"]:visible').filter(has_text=exact)]
@@ -245,7 +315,7 @@ def select_spec_type(page, field, name, *, allow_text_fallback=True):
         raise ToolError("FILL_SPEC_OPTION_MISSING", f"规格下拉框中没有找到唯一的“{name}”选项，没有改用其他规格名称。")
     if chosen.locator("xpath=ancestor-or-self::button").count():
         raise ToolError("FILL_SPEC_OPTION_UNVERIFIED", "找到的规格名称位于按钮中，不能当作下拉选项点击。")
-    chosen.click()
+    click_spec_control(page, chosen)
     wait_until(page, lambda: field.input_value() == name, f"规格类型“{name}”未选中。")
 
 
@@ -290,12 +360,52 @@ def fill_spec_value(page, options, index, value, expected):
         options.nth(index).fill(value, timeout=5000)
         if retained(.5):
             options.nth(index).press("Tab", timeout=3000)
-            if retained(.25):
+            # A visible DOM value can precede the component's delayed blur
+            # commit. Keep ownership until it has survived that commit before
+            # another worker takes focus or the next slot is allocated.
+            if retained(1.0):
                 return
         if attempt < 2:
             print(f"规格值“{value}”未完整保留，正在原输入框修正（{attempt+1}/2），不新增规格。", flush=True)
     actual = options.evaluate_all("els=>els.map(el=>el.value)")
     raise ToolError("FILL_SPEC_COMMIT_REJECTED", f"规格值“{value}”整段填写后仍未保留；页面现有{actual}。")
+
+
+@ui_operation
+def add_spec_type(page, spec, index):
+    """Activate this one native add button, then require its new row.
+
+    Keyboard activation does not wait for a stable pointer rectangle. It stays
+    attached to the checked button even if the form's layout moves.
+    """
+    button = unique(spec.get_by_role("button", name=re.compile(r"^添加规格类型")), "添加规格类型")
+    handle = button.element_handle(timeout=3000)
+    if handle is None:
+        raise ToolError("FILL_SPEC_ADD_UNAVAILABLE", "未找到添加规格类型按钮。")
+    try:
+        state = handle.evaluate(r'''el=>{
+          el.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});
+          const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+          const hit=document.elementFromPoint(x,y);
+          return {native:el.tagName==='BUTTON'&&el.type==='button',
+            text:(el.innerText||'').trim(),disabled:el.disabled||el.getAttribute('aria-disabled')==='true',
+            visible:el.isConnected&&r.width>0&&r.height>0&&getComputedStyle(el).visibility!=='hidden',
+            clear:!!hit&&(hit===el||el.contains(hit)),visibility:document.visibilityState};
+        }''')
+        if (not state['native'] or not re.fullmatch(r"添加规格类型\s*(?:[（(]\s*[01]\s*/\s*2\s*[)）])?", state['text'])
+                or state['disabled'] or not state['visible'] or not state['clear']):
+            raise ToolError("FILL_SPEC_ADD_UNAVAILABLE", f"添加规格类型按钮被遮挡、不可用或状态不符，未触发；页面状态：{state['visibility']}。")
+        handle.press("Space", timeout=3000)
+    except PlaywrightTimeoutError:
+        raise ToolError("FILL_SPEC_ADD_TIMEOUT", "触发添加规格类型按钮超时，未再次触发。") from None
+    finally:
+        handle.dispose()
+    field = spec.locator(f'input[placeholder="规格类型{index}"]')
+    try:
+        field.wait_for(state="visible", timeout=5000)
+    except PlaywrightTimeoutError:
+        raise ToolError("FILL_SPEC_ADD_NOT_CONFIRMED", "已触发一次添加规格类型，但没有确认到新规格行，停止重复添加。") from None
+    return field
 
 
 def build_specs(page, dimensions, progress=None):
@@ -304,10 +414,7 @@ def build_specs(page, dimensions, progress=None):
         raise ToolError("FILL_FORM_NOT_EMPTY", "页面已有规格，停止添加以免重复。请从空白新建页测试。")
     for index, (name, values) in enumerate(dimensions.items(), 1):
         print(f"添加规格：{name}，{len(values)}个选项。", flush=True)
-        add = spec.get_by_role("button", name=re.compile(r"^添加规格类型"))
-        unique(add, "添加规格类型").click()
-        field = spec.locator(f'input[placeholder="规格类型{index}"]')
-        field.wait_for(state="visible", timeout=10000)
+        field = add_spec_type(page, spec, index)
         select_spec_type(page, unique(field, "规格类型"), name)
         block = unique(spec.locator(".goods-spec-row").filter(
             has=page.locator(f'input[placeholder="规格类型{index}"]')
@@ -394,6 +501,7 @@ def fill_sku_table(page, prepared, progress=None, *, verify_only=False):
     scroll = scrolls if scrolls.count() == 1 else None
     original_top = scroll.evaluate("el=>el.scrollTop") if scroll else None
     filled, verified = set(), set()
+    started=time.monotonic(); local_retries=0; native_writes=0; snapshots=0
 
     def notify(checking):
         count = len(verified if checking else filled)
@@ -401,10 +509,12 @@ def fill_sku_table(page, prepared, progress=None, *, verify_only=False):
             print(f"SKU{'回读核对' if checking else '填写'}：{count}/{len(desired)}条。", flush=True)
             if progress:
                 progress({"filled_count": len(filled), "readback_count": len(verified),
-                          "expected_count": len(desired), "phase": "readback" if checking else "fill"})
+                          "expected_count": len(desired), "phase": "readback" if checking else "fill",
+                          "elapsed_seconds":round(time.monotonic()-started,2), "local_retries":local_retries,
+                          "native_writes":native_writes,"table_reads":snapshots})
 
     def settle():
-        page.evaluate("()=>new Promise(resolve=>{setTimeout(resolve,120);requestAnimationFrame(()=>requestAnimationFrame(resolve));})")
+        page.wait_for_timeout(25)
 
     def move(top):
         scroll.evaluate("(el,top)=>{el.scrollTop=top;el.dispatchEvent(new Event('scroll',{bubbles:true}));}", top)
@@ -423,12 +533,17 @@ def fill_sku_table(page, prepared, progress=None, *, verify_only=False):
         except ArithmeticError:
             return False
 
+    def read_window():
+        nonlocal snapshots
+        snapshots+=1
+        return body.evaluate(SKU_WINDOW,dimensions)
+
     def current_row(sku_key, window_top):
-        row = next((row for row in body.evaluate(SKU_WINDOW, dimensions)["rows"]
+        row = next((row for row in read_window()["rows"]
                     if key(row["specs"]) == sku_key), None)
         if row is None and scroll:
             move(window_top)
-            row = next((row for row in body.evaluate(SKU_WINDOW, dimensions)["rows"]
+            row = next((row for row in read_window()["rows"]
                         if key(row["specs"]) == sku_key), None)
         if row is None:
             raise ToolError("FILL_SKU_CHANGED", "表格刷新后没有找到当前颜色和型号组合，已停止，不按旧行号填写。")
@@ -438,13 +553,18 @@ def fill_sku_table(page, prepared, progress=None, *, verify_only=False):
         return body.locator(":scope > tr").nth(row["row_index"]).locator(":scope > td").nth(
             row["controls"][name]["cell_index"]).locator('input[type="text"],input[type="number"]')
 
+    def checked_control(row,name):
+        control=row_control(row,name)
+        if control.count()==0:raise ToolError('FILL_SKU_CHANGED','当前SKU控件正在刷新，等待重新定位。')
+        return unique(control,'SKU数值')
+
     try:
         for checking in ((True,) if verify_only else (False, True)):
             if scroll:
                 move(0)
             for _ in range(500):
                 window_top = scroll.evaluate("el=>el.scrollTop") if scroll else None
-                snapshot = body.evaluate(SKU_WINDOW, dimensions)
+                snapshot = read_window()
                 for observed in snapshot["rows"]:
                     sku_key, target = matching(observed)
                     if checking:
@@ -456,27 +576,56 @@ def fill_sku_table(page, prepared, progress=None, *, verify_only=False):
                         continue
                     if sku_key in filled:
                         continue
-                    for name in ("stock", "group_price_cents", "single_price_cents"):
-                        with ui_transaction(page):
-                            current = current_row(sku_key, window_top)
-                            unique(row_control(current, name), "SKU数值").scroll_into_view_if_needed(timeout=3000)
-                            settle()
-                            current = current_row(sku_key, window_top)
-                            handle = unique(row_control(current, name), "SKU数值").element_handle(timeout=3000)
-                            if handle is None:
-                                raise ToolError("FILL_SKU_CHANGED", "输入前的SKU组合或字段已变化，未向旧位置写入。")
-                            value = str(target[name]) if name == "stock" else format(Decimal(target[name]) / 100, ".2f")
-                            try:
-                                if not handle.evaluate(SKU_INPUT_IDENTITY, {"specs": target["specs"], "field": name}):
-                                    raise ToolError("FILL_SKU_CHANGED", "输入前的SKU组合或字段已变化，未向旧位置写入。")
-                                handle.fill(value, timeout=3000)
-                            finally:
-                                handle.dispose()
-                            page.keyboard.press("Tab")
-                            settle()
-                            after = current_row(sku_key, window_top)
-                            if not same_number(after["controls"][name]["value"], name, target[name]):
-                                raise ToolError("FILL_SKU_READBACK", "SKU输入框没有保留填写的数值。")
+                    for attempt in range(3):
+                        try:
+                            with ui_transaction(page):
+                                current=current_row(sku_key,window_top)
+                                checked_control(current,'stock').evaluate(
+                                    "el=>el.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'})",timeout=1500)
+                                settle()
+                                current=current_row(sku_key,window_top)
+                                for name in ('stock','group_price_cents','single_price_cents'):
+                                    if same_number(current['controls'][name]['value'],name,target[name]):continue
+                                    handle=checked_control(current,name).element_handle(timeout=1500)
+                                    if handle is None:raise ToolError('FILL_SKU_CHANGED','当前SKU输入框刷新，等待重新定位。')
+                                    try:
+                                        if not handle.evaluate(SKU_INPUT_IDENTITY,{'specs':target['specs'],'field':name}):
+                                            raise ToolError('FILL_SKU_CHANGED','当前输入框已不属于此SKU，未写入。')
+                                        value=str(target[name]) if name=='stock' else format(Decimal(target[name])/100,'.2f')
+                                        handle.fill(value,timeout=1500)
+                                        native_writes+=1
+                                        # Keyboard input belongs to the pinned page element.
+                                        try:
+                                            handle.press('Tab',timeout=1500)
+                                        except PlaywrightError as error:
+                                            if not re.search(r'not attached|detached',str(error),re.I):raise
+                                            # Some controlled tables replace the entire
+                                            # row on input. Never type into that old
+                                            # handle again; prove the same SKU received
+                                            # this value and rebind the next control.
+                                            current=current_row(sku_key,window_top)
+                                            if not same_number(current['controls'][name]['value'],name,target[name]):raise
+                                    finally:handle.dispose()
+                                deadline=time.monotonic()+1.5
+                                while True:
+                                    after=current_row(sku_key,window_top)
+                                    if all(same_number(after['controls'][name]['value'],name,target[name])
+                                           for name in ('stock','group_price_cents','single_price_cents')):break
+                                    if time.monotonic()>=deadline:
+                                        raise ToolError('FILL_SKU_READBACK','当前SKU数值未保留。')
+                                    page.wait_for_timeout(50)
+                            break
+                        except (PlaywrightError,ToolError) as error:
+                            transient=(error.code in {'FILL_SKU_CHANGED','FILL_SKU_READBACK'} if isinstance(error,ToolError)
+                                       else isinstance(error,PlaywrightTimeoutError) or bool(re.search(r'not attached|detached',str(error),re.I)))
+                            if not transient or page.is_closed() or attempt==2:
+                                raise
+                            local_retries+=1
+                            if progress:progress({'filled_count':len(filled),'readback_count':len(verified),
+                                'expected_count':len(desired),'phase':'relocating','local_retries':local_retries,
+                                'elapsed_seconds':round(time.monotonic()-started,2),'message':'表格刷新，按规格重新定位当前SKU。'})
+                            if scroll:move(window_top)
+                            page.wait_for_timeout(75)
                     filled.add(sku_key)
                     notify(False)
                 done = verified if checking else filled
@@ -509,6 +658,12 @@ def fill_product(page, prepared, progress=None, *, images_only=False, image_limi
     report = {"status": "filling", "goods_id": prepared["goods_id"], "completed": {},
               "pending": ["商品类目属性需要实际来源值或用户确认", "商品参考价未提供，保持未填", "运费模板及发货设置保持页面原值，尚未核验"],
               "draft_saved": False, "publish_clicked": False, "checked_at": now()}
+    operation_started=time.monotonic();stage_started=operation_started
+    report['stage_seconds']={}
+
+    def timing():
+        report['elapsed_seconds']=round(time.monotonic()-operation_started,1)
+        report['stage_elapsed_seconds']=round(time.monotonic()-stage_started,1)
 
     def stage(name, result):
         report["completed"][name] = result
@@ -517,13 +672,19 @@ def fill_product(page, prepared, progress=None, *, images_only=False, image_limi
             progress(report)
 
     def begin(name, message):
+        nonlocal stage_started
+        if report.get('current_stage'):
+            report['stage_seconds'][report['current_stage']]=round(time.monotonic()-stage_started,1)
+        stage_started=time.monotonic()
         report["current_stage"] = name
+        timing()
         report["updated_at"] = now()
         print(message, flush=True)
         if progress:
             progress(report)
 
     def upload_progress(info):
+        timing()
         report["current_upload"] = info
         report["updated_at"] = now()
         if progress:
@@ -531,6 +692,7 @@ def fill_product(page, prepared, progress=None, *, images_only=False, image_limi
 
     def field_progress(field):
         def update(info):
+            timing()
             report[field] = info
             report["updated_at"] = now()
             if progress:
@@ -589,9 +751,10 @@ def fill_product(page, prepared, progress=None, *, images_only=False, image_limi
         begin("skus", "10. 按规格组合填写拼单价、单买价和库存，并回读。")
         stage("skus", fill_sku_table(page, prepared, progress=field_progress("current_skus")))
         report["status"] = "known_fields_filled_without_saving"
+        report['stage_seconds']['skus']=round(time.monotonic()-stage_started,1)
+        timing()
         report["current_stage"] = "stopped_for_review"
         report["updated_at"] = now()
-        title.scroll_into_view_if_needed()
         print("已填写可确认的原始商品字段。停在页面，不保存草稿，不提交上架。", flush=True)
         for pending in report["pending"]:
             print("待确认：", pending, flush=True)
@@ -599,6 +762,7 @@ def fill_product(page, prepared, progress=None, *, images_only=False, image_limi
             progress(report)
         return report
     except Exception as error:
+        timing()
         report["status"] = "fill_stopped_without_saving"
         report["error_code"] = getattr(error, "code", "FILL_ERROR")
         report["error_message"] = str(error)

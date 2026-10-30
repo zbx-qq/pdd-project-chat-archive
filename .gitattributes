@@ -1,0 +1,5 @@
+# Keep exported archive bytes stable for the SHA-256 manifest on Windows/Linux.
+conversation.json text eol=lf
+conversation.md text eol=lf
+attachments.md text eol=lf
+manifest.json text eol=lf

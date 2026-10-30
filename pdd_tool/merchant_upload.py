@@ -15,6 +15,7 @@ from playwright.sync_api import Error as PlaywrightError, TimeoutError as Playwr
 
 from .core import ToolError
 from .ui_guard import ui_operation
+from .diagnostics import diagnostic_folder
 
 
 def _one_visible(locator, description):
@@ -45,7 +46,7 @@ def wait_upload_ready(page, timeout_seconds=20):
 
 def upload_menu_diagnostics(page, area, button):
     """Record the actual upload component on user-run failure, not cookies."""
-    folder = Path(__file__).resolve().parent.parent / "data/merchant-step1"
+    folder = diagnostic_folder(Path(__file__).resolve().parent.parent / "data/merchant-step1")
     folder.mkdir(parents=True, exist_ok=True)
     try:
         controls = area.locator(
@@ -113,7 +114,7 @@ def open_upload_menu(page, area, button):
         deadline = time.monotonic() + 3
         point = None
         while time.monotonic() < deadline:
-            if button.is_visible():
+            if button.is_visible() or image_dialog(page) is not None:
                 return
             point = exposed_point(trigger)
             if point:
@@ -124,7 +125,11 @@ def open_upload_menu(page, area, button):
         print("鼠标移入上传图片方框。", flush=True)
         page.mouse.move(point["x"], point["y"])
         try:
-            button.wait_for(state="visible", timeout=1500)
+            deadline=time.monotonic()+1.5
+            while not button.is_visible() and image_dialog(page) is None and time.monotonic()<deadline:
+                page.wait_for_timeout(75)
+            if not button.is_visible() and image_dialog(page) is None:
+                raise PlaywrightTimeoutError('Upload menu not visible after hover')
         except PlaywrightTimeoutError:
             # Re-check the current tile before clicking; it may have moved or
             # been replaced. Never reuse coordinates for a different element.
@@ -134,7 +139,11 @@ def open_upload_menu(page, area, button):
                 raise ToolError("FILL_UPLOAD_ENTRY_COVERED", "上传入口已经变化或被遮挡，未发送鼠标点击。")
             print("悬停后未展开，点击上传图片方框。", flush=True)
             page.mouse.click(point["x"], point["y"])
-            button.wait_for(state="visible", timeout=3000)
+            deadline=time.monotonic()+3
+            while not button.is_visible() and image_dialog(page) is None and time.monotonic()<deadline:
+                page.wait_for_timeout(75)
+            if not button.is_visible() and image_dialog(page) is None:
+                raise ToolError('FILL_UPLOAD_MENU_BLOCKED','没有出现本地上传菜单或图片选择弹窗。')
     except (PlaywrightError, ToolError) as error:
         upload_menu_diagnostics(page, area, button)
         print(f"上传菜单操作记录：{str(error)[-2400:]}", flush=True)
@@ -194,12 +203,12 @@ def choose_local_files(page, area, control, marker, paths, notify=None):
         clicked_modal = False
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and not events:
-            if button.is_visible() and not clicked_root:
+            dialog = image_dialog(page)
+            if dialog is None and button.is_visible() and not clicked_root:
                 state("clicking_visible_local_upload")
                 button.click(timeout=10000)
                 clicked_root = True
                 continue
-            dialog = image_dialog(page)
             if dialog is not None and not clicked_modal:
                 state("clicking_image_dialog_local_upload")
                 local = _one_visible(dialog.get_by_role("button", name="本地上传", exact=True), "图片弹窗本地上传")
