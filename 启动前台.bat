@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-".venv\Scripts\python.exe" "start_web.py"
+"D:\Conda\envs\ai-D\python.exe" "start_web.py"
 pause

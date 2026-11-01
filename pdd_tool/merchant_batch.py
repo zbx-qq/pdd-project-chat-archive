@@ -16,9 +16,10 @@ from .ui_guard import WINDOW_SLOTS
 
 
 class ExistingChromeMerchant:
-    def __init__(self, store, store_name, image_hosts, *, browser_connection=None, operation_guard=None):
+    def __init__(self, store, store_name, image_hosts, *, browser_connection=None, operation_guard=None, endpoint_provider=None):
         self.store, self.store_name, self.image_hosts = store, store_name, image_hosts
         self.browser_connection = browser_connection
+        self.endpoint_provider = endpoint_provider or (lambda: 'chrome')
         self.operation_guard=operation_guard
         self.stack = ExitStack()
         self.failed_pages=[]
@@ -28,7 +29,7 @@ class ExistingChromeMerchant:
             WINDOW_SLOTS.acquire()
             self.stack.callback(WINDOW_SLOTS.release)
             connection = self.browser_connection or connected_browser
-            self.raw_browser = self.stack.enter_context(connection('chrome'))
+            self.raw_browser = self.stack.enter_context(connection(self.endpoint_provider()))
             contexts = [c for c in self.raw_browser.contexts if any(
                 urlsplit(p.url).hostname == 'mms.pinduoduo.com' for p in c.pages)]
             if len(contexts) != 1:

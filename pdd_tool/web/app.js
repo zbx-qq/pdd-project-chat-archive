@@ -163,7 +163,7 @@ async function requestDraftPreview(){const ids=workflowIds.length?workflowIds:ch
   }finally{if(request===workflowRequest)$('draft-precheck').disabled=false;}
 }
 $('links').addEventListener('input',()=>{$('link-count').textContent=`${$('links').value.trim().split(/[\s，,；;]+/).filter(Boolean).length} / ${MAX_BATCH} 条链接`;});
-$('start-collect').addEventListener('click',()=>action(async()=>{const urls=$('links').value;if(!urls.trim())throw new Error('请先粘贴商品链接。');if(urls.trim().split(/[\s，,；;]+/).filter(Boolean).length>MAX_BATCH)throw new Error('每批最多输入10条商品链接。');$('start-collect').disabled=true;try{const result=await api('/api/collect',{urls});toast(`已加入 ${result.item_count} 条链接，正在使用原 Chrome 采集。`);await refresh();$('tasks').scrollIntoView({behavior:'smooth',block:'nearest'});}finally{$('start-collect').disabled=false;}}));
+$('start-collect').addEventListener('click',()=>action(async()=>{const urls=$('links').value;if(!urls.trim())throw new Error('请先粘贴商品链接。');if(urls.trim().split(/[\s，,；;]+/).filter(Boolean).length>MAX_BATCH)throw new Error('每批最多输入10条商品链接。');$('start-collect').disabled=true;try{const result=await api('/api/collect',{urls});toast(`已加入 ${result.item_count} 条链接，正在使用专用 Chrome 采集。`);await refresh();$('tasks').scrollIntoView({behavior:'smooth',block:'nearest'});}finally{$('start-collect').disabled=false;}}));
 $('select-all').addEventListener('change',()=>{
   if($('select-all').checked){for(const p of visibleProducts()){if(selected.has(p.goods_id))continue;if(selected.size>=MAX_BATCH)break;selected.add(p.goods_id);}if(visibleProducts().some(p=>!selected.has(p.goods_id)))toast('每批最多选择10件，已选满。');}
   else{for(const p of visibleProducts())selected.delete(p.goods_id);}
@@ -179,8 +179,9 @@ document.addEventListener('click',event=>{const button=event.target.closest('but
   if(button.dataset.retryFill)action(async()=>{const job=snapshot.jobs.find(j=>j.id===button.dataset.retryFill);const ids=[...new Set(job.items.filter(i=>['failed','interrupted','cancelled'].includes(i.state)&&snapshot.products.some(p=>p.goods_id===i.goods_id)).map(i=>i.goods_id))];if(!ids.length)throw new Error('没有可重新填写的失败商品。');await previewDrafts('fill',ids);});
   if(button.dataset.retry)action(async()=>{await api(`/api/jobs/${button.dataset.retry}/retry`,{});toast('已建立新的采集任务。');await refresh();});
 });
-for(const id of ['connect-browser','browser-nav'])$(id).addEventListener('click',()=>$('browser-dialog').showModal());
-$('open-connection-settings').addEventListener('click',()=>action(async()=>{toast((await api('/api/browser/settings',{})).message);}));
+$('browser-nav').addEventListener('click',()=>$('browser-dialog').showModal());
+$('connect-browser').addEventListener('click',()=>$('open-connection-settings').click());
+$('open-connection-settings').addEventListener('click',()=>action(async()=>{const button=$('open-connection-settings');button.disabled=true;button.textContent='正在打开专用Chrome…';try{toast((await api('/api/browser/settings',{})).message);$('browser-dialog').close();}finally{button.disabled=false;button.textContent='一键打开专用Chrome';}}));
 $('batch-edit').addEventListener('click',()=>action(openEdit));
 $('delete-products').addEventListener('click',()=>action(()=>deleteProducts(chosen())));
 $('edit-dialog').addEventListener('close',()=>{editRequest++;editLoading=false;});

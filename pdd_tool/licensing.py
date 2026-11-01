@@ -144,16 +144,29 @@ class LicenseManager:
         return {'code': code, 'expires_at': payload['expires_at']}
 
 
-def default_data():
+def default_data(*, seller=False):
     if getattr(sys, 'frozen', False):
+        if seller:
+            return Path(sys.executable).resolve().parent / 'data'
         return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PddWorkbench'
     return Path(__file__).resolve().parent.parent / 'data'
 
 
-def create_manager(data):
+def create_manager(data, *, seller=False):
     if getattr(sys, 'frozen', False):
         policy = json.loads(Path(__file__).with_name('license-public.json').read_text(encoding='utf-8'))
-        return LicenseManager(decode(policy['public_key']), Path(data) / 'license-activation.json')
+        public = decode(policy['public_key'])
+        if seller:
+            key_path = Path(data) / 'license-issuer' / 'issuer-private.key'
+            if not key_path.is_file():
+                raise ToolError('ISSUER_KEY_MISSING', '管理端签名私钥缺失，请恢复交付包中的 admin/data/license-issuer；不会自动更换签名。')
+            private = Ed25519PrivateKey.from_private_bytes(key_path.read_bytes())
+            actual = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            if actual != public:
+                raise ToolError('ISSUER_KEY_MISMATCH', '管理端私钥与程序公钥不匹配，请恢复同一套交付文件。')
+            return LicenseManager(public, Path(data) / 'license-activation.json', private_key=private,
+                                  package=Path(sys.executable).resolve().parent.parent / 'buyer' / 'PddWorkbench.exe')
+        return LicenseManager(public, Path(data) / 'license-activation.json')
     private = issuer_key(data)
     public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     return LicenseManager(public, Path(data) / 'license-activation.json', private_key=private,

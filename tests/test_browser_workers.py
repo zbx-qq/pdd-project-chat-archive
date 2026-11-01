@@ -196,7 +196,8 @@ class BrowserWorkerIntegrationTests(unittest.TestCase):
             try:
                 with patch.object(ExistingChromeMerchant,'perform',new=merchant), \
                      patch.object(ExistingChromeCollector,'collect',new=collect), \
-                     patch('pdd_tool.batch_browser.discover_chrome_endpoint',return_value='chrome'):
+                     patch('pdd_tool.batch_browser.discover_chrome_endpoint',return_value='chrome'), \
+                     patch.object(service.chrome,'require_endpoint',return_value='chrome'):
                     for _ in range(2):
                         preview=service.preview_merchant(ids,'fill')
                         run(service.commit_merchant(preview['preview_id'],True)['job_id'])

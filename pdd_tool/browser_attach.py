@@ -94,7 +94,7 @@ def connected_browser(endpoint):
         try:
             browser = playwright.chromium.connect_over_cdp(endpoint, timeout=60000, no_defaults=True)
         except Exception:
-            raise ToolError("CDP_CONNECTION_FAILED", "未连接到原Chrome。请在chrome://inspect/#remote-debugging开启本次浏览器的远程调试，并在Chrome询问连接许可时点允许；不需要重启或重新登录。") from None
+            raise ToolError("CDP_CONNECTION_FAILED", "Chrome连接失败或已断开，请在工作台点击“浏览器连接 → 一键打开专用Chrome”后重试。") from None
         # Exiting Playwright disconnects this client. Never invoke browser.close,
         # context.close or page.close on a browser owned by the user.
         yield browser

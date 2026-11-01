@@ -19,15 +19,16 @@ STOP_CODES = {'LOGIN_OR_SECURITY_REQUIRED', 'SECURITY_CHALLENGE', 'ACCESS_RESTRI
 
 
 class ExistingChromeCollector:
-    def __init__(self, store, *, browser_connection=None, guard=None):
+    def __init__(self, store, *, browser_connection=None, guard=None, endpoint_provider=None):
         self.store = store
         self.browser_connection = browser_connection
+        self.endpoint_provider = endpoint_provider or discover_chrome_endpoint
         self.guard = guard or (lambda: None)
         self.stack = contextlib.ExitStack()
         self.owned_pages = []
 
     def __enter__(self):
-        endpoint = discover_chrome_endpoint()
+        endpoint = self.endpoint_provider()
         if not endpoint:
             raise ToolError('LOCAL_LOGIN_SOURCE_REQUIRED', '尚未连接原Chrome，请在Chrome连接设置中允许远程调试。')
         try:

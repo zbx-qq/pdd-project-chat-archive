@@ -213,6 +213,8 @@ class WebService:
     def __init__(self, data, config=None, *, collector_factory=ExistingChromeCollector,
                  merchant_factory=ExistingChromeMerchant, start_worker=True, license_manager=None):
         self.data=Path(data).resolve()
+        from .dedicated_chrome import DedicatedChrome
+        self.chrome=DedicatedChrome(self.data)
         self.config_path=Path(config).resolve() if config else self.data.parent/'config.local.json'
         self.license_manager=license_manager
         self.collector_factory=collector_factory
@@ -266,7 +268,7 @@ class WebService:
         name=merchant.get('expected_store_name') or ''
         ready=isinstance(name,str) and bool(name.strip())
         return {'max_batch':MAX_BATCH,'max_windows':MAX_WINDOWS,'collect':True,'batch_edit':True,'merchant_fill':ready,'draft_ready':ready,
-                'draft_message':'已接入原Chrome填写、检查及保存回读。保存回读仍待实店验证；默认可先只填写。'
+                'draft_message':'已接入专用Chrome填写、检查及保存回读。保存回读仍待实店验证；默认可先只填写。'
                                 if ready else '草稿保存尚未接通：请先配置目标店铺名称。',
                 'store_name':name if ready else '', 'store_id':'browser-shop-name:'+name if ready else '',
                 'shipping_templates':[{'id':'preserve','name':'沿用商家页面当前选中的运费模板'}] if ready else [],
@@ -625,7 +627,7 @@ class WebService:
             self._item(store,item['id'],'running',message='正在读取商品。')
             try:
                 if 'collector' not in resources:
-                    options={'browser_connection':self.browser_workers.connection,'guard':self.require_license} if self.collector_factory is ExistingChromeCollector else {}
+                    options={'browser_connection':self.browser_workers.connection,'guard':self.require_license,'endpoint_provider':self.chrome.require_endpoint} if self.collector_factory is ExistingChromeCollector else {}
                     resources['collector']=stack.enter_context(self.collector_factory(store,**options))
                 collector=resources['collector']
                 if self._cancelled(store,job['id']) or stop.is_set():
@@ -688,7 +690,7 @@ class WebService:
             try:
                 guard()
                 if 'merchant' not in resources:
-                    options={'browser_connection':self.browser_workers.connection,'operation_guard':self.require_license} if self.merchant_factory is ExistingChromeMerchant else {}
+                    options={'browser_connection':self.browser_workers.connection,'operation_guard':self.require_license,'endpoint_provider':self.chrome.require_endpoint} if self.merchant_factory is ExistingChromeMerchant else {}
                     resources['merchant']=stack.enter_context(self.merchant_factory(store,capability['store_name'],self.profile().get('image_hosts',[]),**options))
                 merchant=resources['merchant']
                 guard()

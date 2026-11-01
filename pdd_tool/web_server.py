@@ -103,9 +103,7 @@ def create_server(service,port=8877):
                 elif path=='/api/merchant/commit':result=service.commit_merchant(body.get('preview_id'),body.get('confirmed'))
                 elif path=='/api/browser/settings':
                     from .browser import launch_options
-                    from .browser_attach import open_chrome_connection_settings
-                    open_chrome_connection_settings(launch_options({})['executable_path'])
-                    result={'message':'已请求普通Chrome打开连接设置，请勾选允许远程调试，并允许连接请求。'}
+                    result=service.chrome.open(launch_options(service.profile())['executable_path'])
                 elif path.startswith('/api/jobs/') and path.endswith('/cancel'):
                     result=service.cancel(path.split('/')[3])
                 elif path.startswith('/api/jobs/') and path.endswith('/retry'):
@@ -131,12 +129,12 @@ def open_workbench(url):
     except (OSError,ToolError):print('请在Chrome地址栏打开上面的本机地址。',flush=True)
 
 
-def main(argv=None):
+def main(argv=None, *, seller=False):
     import sys
     from .licensing import default_data,create_manager
     parser=argparse.ArgumentParser(description='拼多多本地H5工作台')
-    parser.add_argument('--data',default=str(default_data()))
-    parser.add_argument('--port',type=int,default=8878 if getattr(sys,'frozen',False) else 8877)
+    parser.add_argument('--data',default=str(default_data(seller=seller)))
+    parser.add_argument('--port',type=int,default=8877 if seller or not getattr(sys,'frozen',False) else 8878)
     parser.add_argument('--no-open',action='store_true')
     args=parser.parse_args(argv)
     # A second double-click must not mark an already-running service's jobs as
@@ -155,7 +153,7 @@ def main(argv=None):
                         open_workbench(f'http://127.0.0.1:{args.port}')
                 except (OSError,UnicodeError):pass
             return 2
-    manager=create_manager(args.data)
+    manager=create_manager(args.data,seller=seller)
     config=Path(args.data)/'config.local.json' if getattr(sys,'frozen',False) else None
     service=WebService(args.data,config,license_manager=manager)
     try:
