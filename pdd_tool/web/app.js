@@ -6,7 +6,7 @@ const MAX_BATCH=10, MAX_WINDOWS=5, PAGE_SIZE=10;
 let productPage=1;
 let snapshot = {products:[],jobs:[],drafts:[],capabilities:{}}, editPreview=null, draftPreview=null, detailProduct=null;
 let workflowMode='fill', workflowIds=[], workflowRequest=0;
-let toastTimer, refreshing=false, deleting=false;
+let toastTimer, refreshing=false, deleting=false, deleteIds=[];
 let editIds=[],editProducts=[],editLoading=false,editRequest=0,editVersion=0;
 const specPriceDrafts=new Map();
 const esc = value => String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -22,17 +22,34 @@ async function api(path,body){const options={headers:{'X-PDD-Token':token}};if(b
 async function action(fn){try{await fn();}catch(error){toast(error.message);}}
 const chosen = () => {if(!selected.size)throw new Error('请先勾选商品。');if(selected.size>MAX_BATCH)throw new Error('每批最多选择10个商品。');return [...selected];};
 async function deleteProducts(ids){
-  if(deleting)return;
+  if(deleting||$('delete-dialog').open)return;
+  deleteIds=[...ids];
   const scope=ids.length===1?`商品 ${ids[0]}`:`选中的 ${ids.length} 件商品`;
-  if(!window.confirm(`确定删除${scope}？\n删除本地商品和修改稿，保留任务与草稿记录，不删除商家后台商品。`))return;
-  deleting=true;$('delete-products').disabled=true;
+  $('delete-summary').textContent=`确定删除${scope}？`;
+  $('delete-error').hidden=true;
+  $('delete-dialog').showModal();
+}
+async function confirmDeleteProducts(){
+  if(deleting||!deleteIds.length)return;
+  const ids=[...deleteIds];
+  deleting=true;
+  for(const id of ['delete-products','confirm-delete','cancel-delete','close-delete'])$(id).disabled=true;
+  $('confirm-delete').textContent='正在删除…';$('delete-error').hidden=true;
+  let result;
   try{
-    const result=await api('/api/products/delete',{goods_ids:ids,confirmed:true});
-    for(const id of result.goods_ids)selected.delete(id);
-    snapshot.products=snapshot.products.filter(p=>!result.goods_ids.includes(p.goods_id));
-    if(detailProduct&&result.goods_ids.includes(detailProduct.goods_id)){$('detail-dialog').close();detailProduct=null;}
-    renderProducts();toast(`已删除 ${result.deleted} 件本地商品。`);await refresh();
-  }finally{deleting=false;$('delete-products').disabled=false;}
+    result=await api('/api/products/delete',{goods_ids:ids,confirmed:true});
+  }catch(error){
+    $('delete-error').textContent=error.message;$('delete-error').hidden=false;return;
+  }finally{
+    deleting=false;
+    for(const id of ['delete-products','confirm-delete','cancel-delete','close-delete'])$(id).disabled=false;
+    $('confirm-delete').textContent='确认删除';
+  }
+  $('delete-dialog').close();
+  for(const id of result.goods_ids)selected.delete(id);
+  snapshot.products=snapshot.products.filter(p=>!result.goods_ids.includes(p.goods_id));
+  if(detailProduct&&result.goods_ids.includes(detailProduct.goods_id)){$('detail-dialog').close();detailProduct=null;}
+  renderProducts();toast(`已删除 ${result.deleted} 件本地商品。`);await refresh();
 }
 function visibleProducts(){const products=snapshot.products;productPage=Math.max(1,Math.min(productPage,Math.max(1,Math.ceil(products.length/PAGE_SIZE))));return products.slice((productPage-1)*PAGE_SIZE,productPage*PAGE_SIZE);}
 function renderPagination(total){
@@ -184,6 +201,9 @@ $('connect-browser').addEventListener('click',()=>$('open-connection-settings').
 $('open-connection-settings').addEventListener('click',()=>action(async()=>{const button=$('open-connection-settings');button.disabled=true;button.textContent='正在打开专用Chrome…';try{toast((await api('/api/browser/settings',{})).message);$('browser-dialog').close();}finally{button.disabled=false;button.textContent='一键打开专用Chrome';}}));
 $('batch-edit').addEventListener('click',()=>action(openEdit));
 $('delete-products').addEventListener('click',()=>action(()=>deleteProducts(chosen())));
+$('confirm-delete').addEventListener('click',()=>action(confirmDeleteProducts));
+$('delete-dialog').addEventListener('cancel',event=>{if(deleting)event.preventDefault();});
+$('delete-dialog').addEventListener('close',()=>{deleteIds=[];});
 $('edit-dialog').addEventListener('close',()=>{editRequest++;editLoading=false;});
 function invalidateEdit(){editVersion++;editPreview=null;$('apply-edit').disabled=true;$('edit-preview').hidden=true;}
 $('edit-form').addEventListener('input',event=>{invalidateEdit();const input=event.target;if(input.name==='price-mode')togglePricingMode();if(input.dataset.specPrice){const row=input.closest('tr[data-price-goods]');const key=priceDraftKey(row.dataset.priceGoods,row.dataset.priceDimension,row.dataset.priceValue,input.dataset.specPrice);if(input.value==='')specPriceDrafts.delete(key);else specPriceDrafts.set(key,input.value);}});

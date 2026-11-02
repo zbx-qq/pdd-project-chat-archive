@@ -20,7 +20,7 @@ def export(session,thread_id):
             ('license_codes',r'PDD1\.[A-Za-z0-9_-]{30,}\.[A-Za-z0-9_-]{60,}','[授权码已隐去]'),
             ('cookie_headers',r'(?im)^(\s*(?:cookie|set-cookie|authorization)\s*:\s*)[^\r\n]+',r'\1[登录信息已隐去]'),
             ('quoted_credentials',r'''(?i)(["']?(?:access_token|refresh_token|app_secret|client_secret|PDDAccessToken|pdd_user_uin|pdd_user_id|api_key)["']?\s*[:=]\s*)(["'])[^"'\r\n]{8,}\2''',r'\1"[敏感值已隐去]"'),
-            ('secret_query_values',r'(?i)([?&](?:access_token|token|pxq_secret_key|password|secret)=)[^&\s<>"\)]+',r'\1[敏感值已隐去]'),
+            ('secret_query_values',r'(?i)([?&](?:access_token|token|pxq_secret_key|password|secret|_oak_share_ticket|share_oak_ticket|share_oak_rcto|share_uin|refer_share_uin|uin|refer_share_id|_x_share_id)=)[^&\s<>"\)]+',r'\1[敏感值已隐去]'),
             ('local_user_paths',r'(?i)C:(?:[\\/])+Users(?:[\\/])+[^\\/\s<>"\)]+','[本机用户目录]'),
         ]
         for category,pattern,replacement in patterns:
@@ -36,7 +36,7 @@ def export(session,thread_id):
             if record.get('type')!='response_item' or value.get('type')!='message':continue
             role=value.get('role')
             if role not in {'user','assistant'}:continue
-            if value.get('phase') in {'analysis','reasoning'}:continue
+            if value.get('phase') in {'analysis','reasoning'} or value.get('channel') in {'analysis','reasoning'}:continue
             parts=value.get('content',[])
             text='\n'.join(part.get('text','') for part in parts if part.get('type') in {'input_text','output_text'})
             image_count=sum(part.get('type') in {'input_image','image','output_image'} for part in parts)

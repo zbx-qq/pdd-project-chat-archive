@@ -2,28 +2,28 @@
   "schema": "redacted-conversation-backup/v1",
   "thread_id": "01a15757-84bc-7bc1-ba1e-5761edc9f7b2",
   "thread_title": "商品采集与草稿工具",
-  "generated_at": "2026-10-30T18:11:10+08:00",
+  "generated_at": "2026-11-02T19:25:21+08:00",
   "source_kind": "this_thread_local_session_visible_messages",
-  "message_count": 727,
+  "message_count": 905,
   "role_counts": {
-    "user": 237,
-    "assistant": 490
+    "user": 304,
+    "assistant": 601
   },
   "first_message_utc": "2026-10-20T03:25:19.403Z",
-  "last_message_utc": "2026-10-30T10:05:33.901Z",
+  "last_message_utc": "2026-11-02T11:21:57.250Z",
   "cutoff": "本次代码和对话上传请求",
   "original_messages_recovered_despite_compaction": true,
-  "compaction_records_not_exported": 10,
-  "app_context_messages_omitted": 19,
-  "image_parts_omitted": 86,
+  "compaction_records_not_exported": 12,
+  "app_context_messages_omitted": 25,
+  "image_parts_omitted": 91,
   "redactions": {
     "private_keys": 0,
     "access_tokens": 0,
     "license_codes": 0,
     "cookie_headers": 0,
     "quoted_credentials": 1,
-    "secret_query_values": 0,
-    "local_user_paths": 233
+    "secret_query_values": 16,
+    "local_user_paths": 276
   },
   "excluded": [
     "system/developer instructions",
@@ -37,8 +37,8 @@
   ],
   "note": "来自指定聊天日志中的逐条可见文字，不根据摘要补写原文；历史回复不代表当前功能验收状态。",
   "archive_sha256": {
-    "conversation.json": "46310998bfca1bdd87b632e38bacc4da0beeb943a208f05ff5177261bf9c8de3",
-    "conversation.md": "fa1155a9fe3bc3f290c58c65f90a9949029f17ce76b96c376e25d7e78a084063",
-    "attachments.md": "06d76d1400026130254fe446266f2e50459395d0204f6b71974ac0a4f89e2a8a"
+    "conversation.json": "d7cac5d6c03220728b1a64b3c5c1bae183247151a84f4b2c231e513d6274ed0f",
+    "conversation.md": "7bfb2d0fc180c772558e4a136cec7473e3f535d9f758bdb61ceef1d88df21ffd",
+    "attachments.md": "61fa53151df1d2e5fa35fa43533b9de2c5027fbb05b20c90259f37334954d895"
   }
 }
